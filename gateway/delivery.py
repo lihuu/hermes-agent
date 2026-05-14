@@ -147,26 +147,28 @@ class DeliveryRouter:
         Returns:
             Dict with delivery results per target
         """
-        results = {}
-        
-        for target in targets:
-            try:
-                if target.platform == Platform.LOCAL:
-                    result = self._deliver_local(content, job_id, job_name, metadata)
-                else:
-                    result = await self._deliver_to_platform(target, content, metadata)
-                
-                results[target.to_string()] = {
-                    "success": True,
-                    "result": result
-                }
-            except Exception as e:
-                results[target.to_string()] = {
-                    "success": False,
-                    "error": str(e)
-                }
-        
-        return results
+        from hermes_logging import perf_track
+        with perf_track("msg_delivery", num_targets=len(targets)):
+            results = {}
+            
+            for target in targets:
+                try:
+                    if target.platform == Platform.LOCAL:
+                        result = self._deliver_local(content, job_id, job_name, metadata)
+                    else:
+                        result = await self._deliver_to_platform(target, content, metadata)
+                    
+                    results[target.to_string()] = {
+                        "success": True,
+                        "result": result
+                    }
+                except Exception as e:
+                    results[target.to_string()] = {
+                        "success": False,
+                        "error": str(e)
+                    }
+            
+            return results
     
     def _deliver_local(
         self,

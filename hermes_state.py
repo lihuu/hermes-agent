@@ -1690,19 +1690,21 @@ class SessionDB:
         Load messages in the OpenAI conversation format (role + content dicts).
         Used by the gateway to restore conversation history.
         """
+        from hermes_logging import perf_track
         session_ids = [session_id]
         if include_ancestors:
             session_ids = self._session_lineage_root_to_tip(session_id)
 
-        with self._lock:
-            placeholders = ",".join("?" for _ in session_ids)
-            rows = self._conn.execute(
-                "SELECT role, content, tool_call_id, tool_calls, tool_name, "
-                "finish_reason, reasoning, reasoning_content, reasoning_details, "
-                "codex_reasoning_items, codex_message_items "
-                f"FROM messages WHERE session_id IN ({placeholders}) ORDER BY timestamp, id",
-                tuple(session_ids),
-            ).fetchall()
+        with perf_track("db_load_context", session_id=session_id):
+            with self._lock:
+                placeholders = ",".join("?" for _ in session_ids)
+                rows = self._conn.execute(
+                    "SELECT role, content, tool_call_id, tool_calls, tool_name, "
+                    "finish_reason, reasoning, reasoning_content, reasoning_details, "
+                    "codex_reasoning_items, codex_message_items "
+                    f"FROM messages WHERE session_id IN ({placeholders}) ORDER BY timestamp, id",
+                    tuple(session_ids),
+                ).fetchall()
 
         messages = []
         for row in rows:
