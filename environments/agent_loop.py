@@ -20,6 +20,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
 
+from hermes_logging import perf_track
 from model_tools import handle_function_call
 from tools.terminal_tool import get_active_env
 from tools.tool_result_storage import maybe_persist_tool_result, enforce_turn_budget
@@ -227,7 +228,8 @@ class HermesAgentLoop:
             # Make the API call -- standard OpenAI spec
             api_start = _time.monotonic()
             try:
-                response = await self.server.chat_completion(**chat_kwargs)
+                with perf_track("llm_call", turn=turn + 1, model=getattr(self.server, "model", "unknown")):
+                    response = await self.server.chat_completion(**chat_kwargs)
             except Exception as e:
                 api_elapsed = _time.monotonic() - api_start
                 logger.error("API call failed on turn %d (%.1fs): %s", turn + 1, api_elapsed, e)
@@ -406,13 +408,14 @@ class HermesAgentLoop:
                                     loop = asyncio.get_running_loop()
                                     # Capture current tool_name/args for the lambda
                                     _tn, _ta, _tid = tool_name, args, self.task_id
-                                    tool_result = await loop.run_in_executor(
-                                        _tool_executor,
-                                        lambda: handle_function_call(
-                                            _tn, _ta, task_id=_tid,
-                                            user_task=_user_task,
-                                        ),
-                                    )
+                                    with perf_track("tool_exec", tool=tool_name, task_id=self.task_id):
+                                        tool_result = await loop.run_in_executor(
+                                            _tool_executor,
+                                            lambda: handle_function_call(
+                                                _tn, _ta, task_id=_tid,
+                                                user_task=_user_task,
+                                            ),
+                                        )
                                     tool_elapsed = _time.monotonic() - tool_submit_time
 
                                 # Log slow tools and thread pool stats for debugging
@@ -455,21 +458,22 @@ class HermesAgentLoop:
                             pass
 
                     tc_id = tc.get("id", "") if isinstance(tc, dict) else tc.id
-                    tool_result = maybe_persist_tool_result(
-                        content=tool_result,
-                        tool_name=tool_name,
-                        tool_use_id=tc_id,
-                        env=get_active_env(self.task_id),
-                        config=self.budget_config,
-                    )
+                    with perf_track("state_persist", session_id=self.task_id):
+                        tool_result = maybe_persist_tool_result(
+                            content=tool_result,
+                            tool_name=tool_name,
+                            tool_use_id=tc_id,
+                            env=get_active_env(self.task_id),
+                            config=self.budget_config,
+                        )
 
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc_id,
-                            "content": tool_result,
-                        }
-                    )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "content": tool_result,
+                            }
+                        )
 
                 num_tcs = len(assistant_msg.tool_calls)
                 if num_tcs > 0:
