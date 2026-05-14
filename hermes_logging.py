@@ -26,6 +26,7 @@ Session context:
 import logging
 import os
 import threading
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional, Sequence
@@ -81,6 +82,35 @@ def set_session_context(session_id: str) -> None:
 def clear_session_context() -> None:
     """Clear the session ID for the current thread."""
     _session_context.session_id = None
+
+
+class perf_track:
+    """Context manager for surgical performance monitoring."""
+
+    def __init__(self, step_name: str, **metadata):
+        self.step_name = step_name
+        self.metadata = metadata
+        self.start_ts = None
+        self.start_mono = None
+
+    def __enter__(self):
+        self.start_ts = time.time()
+        self.start_mono = time.monotonic()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        end_ts = time.time()
+        duration_ms = int((time.monotonic() - self.start_mono) * 1000)
+        status = "success" if exc_type is None else "error"
+
+        # Use the base logger to ensure it goes to agent.log
+        perf_logger = logging.getLogger("hermes.perf")
+        meta_str = " ".join([f'{k}="{v}"' for k, v in self.metadata.items()])
+        perf_logger.info(
+            f"[PERF] step=\"{self.step_name}\" "
+            f"start_ts={self.start_ts:.3f} end_ts={end_ts:.3f} "
+            f"duration_ms={duration_ms} status=\"{status}\" {meta_str}"
+        )
 
 
 # ---------------------------------------------------------------------------
