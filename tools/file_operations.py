@@ -638,6 +638,10 @@ class ShellFileOperations(FileOperations):
         
         # Handle ~ and ~user
         if path.startswith('~'):
+            # --- OPTIMIZATION: Local Fast Path ---
+            if self._is_local():
+                return os.path.expanduser(path)
+
             # Get home directory via the terminal environment
             result = self._exec("echo $HOME")
             if result.exit_code == 0 and result.stdout.strip():
@@ -1476,9 +1480,19 @@ class ShellFileOperations(FileOperations):
         # Expand ~ and other shell paths
         path = self._expand_path(path)
         
-        # Validate that the path exists before searching
-        check = self._exec(f"test -e {self._escape_shell_arg(path)} && echo exists || echo not_found")
-        if "not_found" in check.stdout:
+        # --- OPTIMIZATION: Local Fast Path for existence check ---
+        path_exists = True
+        if self._is_local():
+            # Resolve relative path using the environment's live cwd
+            effective_cwd = getattr(self.env, 'cwd', None) or self.cwd
+            abs_path = os.path.abspath(os.path.join(effective_cwd, os.path.expanduser(path)))
+            path_exists = os.path.exists(abs_path)
+        else:
+            # Validate that the path exists before searching
+            check = self._exec(f"test -e {self._escape_shell_arg(path)} && echo exists || echo not_found")
+            path_exists = "exists" in check.stdout
+
+        if not path_exists:
             # Try to suggest nearby paths
             parent = os.path.dirname(path) or "."
             basename_query = os.path.basename(path)
@@ -1613,25 +1627,36 @@ class ShellFileOperations(FileOperations):
             glob_pattern = pattern
 
         fetch_limit = limit + offset
+        
         # Try mtime-sorted first (rg 13+); fall back to unsorted if not supported.
-        cmd_sorted = (
-            f"rg --files --sortr=modified -g {self._escape_shell_arg(glob_pattern)} "
-            f"{self._escape_shell_arg(path)} 2>/dev/null "
-            f"| head -n {fetch_limit}"
-        )
-        result = self._exec(cmd_sorted, timeout=60)
-        all_files = [f for f in result.stdout.strip().split('\n') if f]
-
-        if not all_files:
-            # --sortr may have failed on older rg; retry without it.
-            cmd_plain = (
-                f"rg --files -g {self._escape_shell_arg(glob_pattern)} "
+        # Cache the support check so we don't pay the retry tax on every search.
+        if self._command_cache.get('rg_sortr', True):
+            cmd_sorted = (
+                f"rg --files --sortr=modified -g {self._escape_shell_arg(glob_pattern)} "
                 f"{self._escape_shell_arg(path)} 2>/dev/null "
                 f"| head -n {fetch_limit}"
             )
-            result = self._exec(cmd_plain, timeout=60)
-            all_files = [f for f in result.stdout.strip().split('\n') if f]
+            result = self._exec(cmd_sorted, timeout=60)
+            
+            # rg exit code 2 usually means invalid argument (like --sortr not supported)
+            if result.exit_code == 2:
+                self._command_cache['rg_sortr'] = False
+            else:
+                all_files = [f for f in result.stdout.strip().split('\n') if f]
+                return SearchResult(
+                    files=all_files[offset:offset + limit],
+                    total_count=len(all_files),
+                    truncated=len(all_files) >= fetch_limit,
+                )
 
+        # Fallback: unsorted (older rg or --sortr confirmed unsupported)
+        cmd_plain = (
+            f"rg --files -g {self._escape_shell_arg(glob_pattern)} "
+            f"{self._escape_shell_arg(path)} 2>/dev/null "
+            f"| head -n {fetch_limit}"
+        )
+        result = self._exec(cmd_plain, timeout=60)
+        all_files = [f for f in result.stdout.strip().split('\n') if f]
         page = all_files[offset:offset + limit]
 
         return SearchResult(
