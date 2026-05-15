@@ -88,6 +88,12 @@ class _OpenAIProxy:
     __slots__ = ()
 
     def __call__(self, *args, **kwargs):
+        # Automatically inject pooled http_client if not provided to reduce
+        # handshake overhead for auxiliary tasks.
+        if "http_client" not in kwargs:
+            base_url = kwargs.get("base_url")
+            if base_url and isinstance(base_url, str) and base_url.startswith("http"):
+                kwargs["http_client"] = _get_pooled_http_client(base_url)
         return _load_openai_cls()(*args, **kwargs)
 
     def __instancecheck__(self, obj):
@@ -105,6 +111,47 @@ from hermes_constants import OPENROUTER_BASE_URL
 from utils import base_url_host_matches, base_url_hostname, normalize_proxy_env_vars
 
 logger = logging.getLogger(__name__)
+
+# Global connection pool for auxiliary clients to reduce TLS handshake overhead.
+_AUX_HTTP_CLIENT_POOL: Dict[str, List[Any]] = {}
+_AUX_HTTP_CLIENT_LOCK = threading.Lock()
+
+
+def _get_pooled_http_client(base_url: str) -> Optional[Any]:
+    """Lease an HTTP client from the global pool."""
+    import httpx
+    with _AUX_HTTP_CLIENT_LOCK:
+        if base_url not in _AUX_HTTP_CLIENT_POOL:
+            _AUX_HTTP_CLIENT_POOL[base_url] = []
+        pool = _AUX_HTTP_CLIENT_POOL[base_url]
+        while pool:
+            client = pool.pop()
+            if not getattr(client, "is_closed", False):
+                return client
+
+    # Build new client if pool is empty or stale
+    from agent.model_metadata import _resolve_requests_verify
+    verify = _resolve_requests_verify()
+    return httpx.Client(
+        timeout=httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=30.0),
+        verify=verify,
+        follow_redirects=True,
+    )
+
+
+def _release_http_client(base_url: str, client: Any) -> None:
+    """Return an HTTP client to the global pool."""
+    if not base_url or client is None:
+        if client:
+            try:
+                client.close()
+            except Exception:
+                pass
+        return
+    with _AUX_HTTP_CLIENT_LOCK:
+        if base_url not in _AUX_HTTP_CLIENT_POOL:
+            _AUX_HTTP_CLIENT_POOL[base_url] = []
+        _AUX_HTTP_CLIENT_POOL[base_url].append(client)
 
 
 def _safe_isinstance(obj: Any, maybe_type: Any) -> bool:

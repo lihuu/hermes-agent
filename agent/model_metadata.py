@@ -37,8 +37,13 @@ def _resolve_requests_verify() -> bool | str:
     """
     for env_var in ("HERMES_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
         val = os.getenv(env_var)
-        if val and os.path.isfile(val):
-            return val
+        if val:
+            if os.path.isfile(val):
+                logger.debug(f"[SSL_TRACE] Using CA bundle from {env_var}: {val}")
+                return val
+            else:
+                logger.warning(f"[SSL_TRACE] {env_var} is set but file does not exist: {val}")
+    logger.debug("[SSL_TRACE] No CA bundle env vars found or files don't exist. Falling back to default.")
     return True
 
 # Provider names that can appear as a "provider:" prefix before a model ID.
@@ -192,8 +197,11 @@ DEFAULT_CONTEXT_LENGTHS = {
     "llama": 131072,
     # Qwen — specific model families before the catch-all.
     # Official docs: https://help.aliyun.com/zh/model-studio/developer-reference/
-    "qwen3-coder-plus": 1000000,  # 1M context
-    "qwen3-coder": 262144,        # 256K context
+    "qwen3.6-plus": 1000000,        # 1M context
+    "qwen3.6-coder-plus": 1000000,  # 1M context
+    "qwen3.6": 131072,              # base qwen3.6 models
+    "qwen3-coder-plus": 1000000,    # 1M context
+    "qwen3-coder": 262144,          # 256K context
     "qwen": 131072,
     # MiniMax — official docs: 204,800 context for all models
     # https://platform.minimax.io/docs/api-reference/text-anthropic-api

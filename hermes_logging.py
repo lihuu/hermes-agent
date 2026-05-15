@@ -79,6 +79,11 @@ def set_session_context(session_id: str) -> None:
     _session_context.session_id = session_id
 
 
+def get_session_context() -> Optional[str]:
+    """Get the session ID for the current thread."""
+    return getattr(_session_context, "session_id", None)
+
+
 def clear_session_context() -> None:
     """Clear the session ID for the current thread."""
     _session_context.session_id = None

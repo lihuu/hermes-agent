@@ -48,11 +48,14 @@ import sys
 import tempfile
 import time
 import threading
+from collections import defaultdict
 from types import SimpleNamespace
 import urllib.request
 import uuid
 from typing import List, Dict, Any, Optional
 from urllib.parse import urlparse, parse_qs, urlunparse
+
+from agent.model_metadata import _resolve_requests_verify
 # NOTE: `from openai import OpenAI` is deliberately NOT at module top — the
 # SDK pulls ~240 ms of imports. We expose `OpenAI` as a thin proxy object
 # that imports the SDK on first call/isinstance check. This preserves:
@@ -1107,6 +1110,11 @@ class AIAgent:
         "[hermes-agent: tool call arguments were corrupted in this session and "
         "have been dropped to keep the conversation alive. See issue #15236.]"
     )
+
+    # Shared connection pooling across all AIAgent instances. Reduces TLS
+    # handshake overhead by reusing connections across tool-loop turns.
+    _http_client_pool: Dict[str, List[Any]] = defaultdict(list)
+    _http_client_lock = threading.Lock()
 
     @property
     def base_url(self) -> str:
@@ -4581,45 +4589,47 @@ class AIAgent:
                 self._ensure_db_session()
             start_idx = len(conversation_history) if conversation_history else 0
             flush_from = max(start_idx, self._last_flushed_db_idx)
-            for msg in messages[flush_from:]:
-                role = msg.get("role", "unknown")
-                content = msg.get("content")
-                # Persist multimodal tool results as their text summary only —
-                # base64 images would bloat the session DB and aren't useful
-                # for cross-session replay.
-                if _is_multimodal_tool_result(content):
-                    content = _multimodal_text_summary(content)
-                elif isinstance(content, list):
-                    # List of OpenAI-style content parts: strip images, keep text.
-                    _txt = []
-                    for p in content:
-                        if isinstance(p, dict) and p.get("type") == "text":
-                            _txt.append(str(p.get("text", "")))
-                        elif isinstance(p, dict) and p.get("type") in {"image", "image_url", "input_image"}:
-                            _txt.append("[screenshot]")
-                    content = "\n".join(_txt) if _txt else None
-                tool_calls_data = None
-                if hasattr(msg, "tool_calls") and isinstance(msg.tool_calls, list) and msg.tool_calls:
-                    tool_calls_data = [
-                        {"name": tc.function.name, "arguments": tc.function.arguments}
-                        for tc in msg.tool_calls
-                    ]
-                elif isinstance(msg.get("tool_calls"), list):
-                    tool_calls_data = msg["tool_calls"]
-                self._session_db.append_message(
-                    session_id=self.session_id,
-                    role=role,
-                    content=content,
-                    tool_name=msg.get("tool_name"),
-                    tool_calls=tool_calls_data,
-                    tool_call_id=msg.get("tool_call_id"),
-                    finish_reason=msg.get("finish_reason"),
-                    reasoning=msg.get("reasoning") if role == "assistant" else None,
-                    reasoning_content=msg.get("reasoning_content") if role == "assistant" else None,
-                    reasoning_details=msg.get("reasoning_details") if role == "assistant" else None,
-                    codex_reasoning_items=msg.get("codex_reasoning_items") if role == "assistant" else None,
-                    codex_message_items=msg.get("codex_message_items") if role == "assistant" else None,
-                )
+            from hermes_logging import perf_track
+            with perf_track("state_persist", session_id=self.session_id):
+                for msg in messages[flush_from:]:
+                    role = msg.get("role", "unknown")
+                    content = msg.get("content")
+                    # Persist multimodal tool results as their text summary only —
+                    # base64 images would bloat the session DB and aren't useful
+                    # for cross-session replay.
+                    if _is_multimodal_tool_result(content):
+                        content = _multimodal_text_summary(content)
+                    elif isinstance(content, list):
+                        # List of OpenAI-style content parts: strip images, keep text.
+                        _txt = []
+                        for p in content:
+                            if isinstance(p, dict) and p.get("type") == "text":
+                                _txt.append(str(p.get("text", "")))
+                            elif isinstance(p, dict) and p.get("type") in {"image", "image_url", "input_image"}:
+                                _txt.append("[screenshot]")
+                        content = "\n".join(_txt) if _txt else None
+                    tool_calls_data = None
+                    if hasattr(msg, "tool_calls") and isinstance(msg.tool_calls, list) and msg.tool_calls:
+                        tool_calls_data = [
+                            {"name": tc.function.name, "arguments": tc.function.arguments}
+                            for tc in msg.tool_calls
+                        ]
+                    elif isinstance(msg.get("tool_calls"), list):
+                        tool_calls_data = msg["tool_calls"]
+                    self._session_db.append_message(
+                        session_id=self.session_id,
+                        role=role,
+                        content=content,
+                        tool_name=msg.get("tool_name"),
+                        tool_calls=tool_calls_data,
+                        tool_call_id=msg.get("tool_call_id"),
+                        finish_reason=msg.get("finish_reason"),
+                        reasoning=msg.get("reasoning") if role == "assistant" else None,
+                        reasoning_content=msg.get("reasoning_content") if role == "assistant" else None,
+                        reasoning_details=msg.get("reasoning_details") if role == "assistant" else None,
+                        codex_reasoning_items=msg.get("codex_reasoning_items") if role == "assistant" else None,
+                        codex_message_items=msg.get("codex_message_items") if role == "assistant" else None,
+                    )
             self._last_flushed_db_idx = len(messages)
         except Exception as e:
             logger.warning("Session DB append_message failed: %s", e)
@@ -5727,6 +5737,11 @@ class AIAgent:
         except Exception:
             pass
 
+        # 2. Close pooled HTTP clients
+        # NOTE: Class-level shared pool is NOT cleared here to allow connection
+        # reuse across sessions/turns. Connections close naturally on timeout.
+        pass
+
         # 2. Clean terminal sandbox environments
         try:
             cleanup_vm(task_id)
@@ -6497,12 +6512,46 @@ class AIAgent:
             # Explicitly read proxy settings while still honoring NO_PROXY for
             # loopback / local endpoints such as a locally hosted sub2api.
             _proxy = _get_proxy_for_base_url(base_url)
+            _verify = _resolve_requests_verify()
             return _httpx.Client(
                 transport=_httpx.HTTPTransport(socket_options=_sock_opts),
                 proxy=_proxy,
+                verify=_verify,
             )
         except Exception:
             return None
+
+    def _get_pooled_http_client(self, base_url: str) -> Any:
+        """Lease an HTTP client from the pool for a specific base_url."""
+        with self._http_client_lock:
+            pool = self._http_client_pool[base_url]
+            while pool:
+                client = pool.pop()
+                # Check if client is still healthy/open
+                if not getattr(client, "is_closed", False):
+                    return client
+        return self._build_keepalive_http_client(base_url)
+
+    def _release_http_client(self, base_url: str, client: Any, discard: bool = False) -> None:
+        """Return an HTTP client to the pool or discard it if unhealthy/aborted."""
+        if discard:
+            self._force_close_tcp_sockets(client)
+            try:
+                client.close()
+            except Exception:
+                pass
+            return
+
+        if not base_url:
+            # Cannot pool without a key
+            try:
+                client.close()
+            except Exception:
+                pass
+            return
+
+        with self._http_client_lock:
+            self._http_client_pool[base_url].append(client)
 
     def _create_openai_client(self, client_kwargs: dict, *, reason: str, shared: bool) -> Any:
         from agent.auxiliary_client import _validate_base_url, _validate_proxy_env_urls
@@ -6517,6 +6566,30 @@ class AIAgent:
         client_kwargs = dict(client_kwargs)
         _validate_proxy_env_urls()
         _validate_base_url(client_kwargs.get("base_url"))
+        # Connection pooling for per-request clients (tool loops etc.).
+        # Reduces TLS handshake overhead by reusing connections.
+        if "http_client" not in client_kwargs:
+            base_url = str(client_kwargs.get("base_url", "") or "")
+            if not shared:
+                http_client = self._get_pooled_http_client(base_url)
+                client_kwargs["http_client"] = http_client
+            else:
+                # Primary/shared clients use their own persistent keepalive client
+                keepalive_http = self._build_keepalive_http_client(base_url)
+                if keepalive_http is not None:
+                    client_kwargs["http_client"] = keepalive_http
+
+        def _tag_leased(c):
+            if not shared and "http_client" in client_kwargs:
+                # Tag per-request clients so _close_openai_client returns their
+                # transport to the pool instead of closing it.
+                try:
+                    c._leased_from_pool = True
+                    c._leased_base_url = str(client_kwargs.get("base_url", "") or "")
+                except Exception:
+                    pass
+            return c
+
         if self.provider == "copilot-acp" or str(client_kwargs.get("base_url", "")).startswith("acp://copilot"):
             from agent.copilot_acp_client import CopilotACPClient
 
@@ -6527,7 +6600,7 @@ class AIAgent:
                 shared,
                 self._client_log_context(),
             )
-            return client
+            return _tag_leased(client)
         if self.provider == "google-gemini-cli" or str(client_kwargs.get("base_url", "")).startswith("cloudcode-pa://"):
             from agent.gemini_cloudcode_adapter import GeminiCloudCodeClient
 
@@ -6543,7 +6616,7 @@ class AIAgent:
                 shared,
                 self._client_log_context(),
             )
-            return client
+            return _tag_leased(client)
         if self.provider == "gemini":
             from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
 
@@ -6564,7 +6637,7 @@ class AIAgent:
                     shared,
                     self._client_log_context(),
                 )
-                return client
+                return _tag_leased(client)
         # Inject TCP keepalives so the kernel detects dead provider connections
         # instead of letting them sit silently in CLOSE-WAIT (#10324).  Without
         # this, a peer that drops mid-stream leaves the socket in a state where
@@ -6582,20 +6655,18 @@ class AIAgent:
         # constructs a fresh one — no stale closed transport can be reused.
         # Tests in ``tests/run_agent/test_create_openai_client_reuse.py`` and
         # ``tests/run_agent/test_sequential_chats_live.py`` pin this invariant.
-        if "http_client" not in client_kwargs:
-            keepalive_http = self._build_keepalive_http_client(client_kwargs.get("base_url", ""))
-            if keepalive_http is not None:
-                client_kwargs["http_client"] = keepalive_http
+
         # Uses the module-level `OpenAI` name, resolved lazily on first
         # access via __getattr__ below. Tests patch via `run_agent.OpenAI`.
         client = OpenAI(**client_kwargs)
+
         logger.info(
             "OpenAI client created (%s, shared=%s) %s",
             reason,
             shared,
             self._client_log_context(),
         )
-        return client
+        return _tag_leased(client)
 
     @staticmethod
     def _force_close_tcp_sockets(client: Any) -> int:
@@ -6610,12 +6681,19 @@ class AIAgent:
         Returns the number of sockets force-closed.
         """
         import socket as _socket
+        import httpx as _httpx
 
         closed = 0
         try:
+            # If it's an OpenAI client, get the underlying httpx client
             http_client = getattr(client, "_client", None)
             if http_client is None:
-                return 0
+                # Maybe it IS an httpx client?
+                if isinstance(client, _httpx.Client):
+                    http_client = client
+                else:
+                    return 0
+
             transport = getattr(http_client, "_transport", None)
             if transport is None:
                 return 0
@@ -6659,6 +6737,28 @@ class AIAgent:
     def _close_openai_client(self, client: Any, *, reason: str, shared: bool) -> None:
         if client is None:
             return
+
+        # Pooled client recovery: if this client was leased from the pool,
+        # we try to return its underlying transport instead of closing it.
+        # However, if the reason indicates an abort (interrupt or stale
+        # connection), we discard the transport and force-close its sockets
+        # to ensure the hung request is truly killed.
+        if not shared and getattr(client, "_leased_from_pool", False):
+            is_abort = any(kw in reason for kw in ("interrupt", "stale", "kill", "abort"))
+            base_url = getattr(client, "_leased_base_url", "")
+            http_client = getattr(client, "_client", None)
+            if http_client:
+                self._release_http_client(base_url, http_client, discard=is_abort)
+            
+            if not is_abort:
+                logger.info(
+                    "OpenAI client returned to pool (%s, shared=%s) %s",
+                    reason,
+                    shared,
+                    self._client_log_context(),
+                )
+                return
+
         # Force-close TCP sockets first to prevent CLOSE-WAIT accumulation,
         # then do the graceful SDK-level close.
         force_closed = self._force_close_tcp_sockets(client)
@@ -7408,10 +7508,14 @@ class AIAgent:
         the main retry loop can try again with backoff / credential rotation /
         provider fallback.
         """
+        import hermes_logging
+        _current_session_id = hermes_logging.get_session_context()
         result = {"response": None, "error": None}
         request_client_holder = {"client": None}
 
         def _call():
+            if _current_session_id:
+                hermes_logging.set_session_context(_current_session_id)
             try:
                 if self.api_mode == "codex_responses":
                     request_client_holder["client"] = self._create_request_openai_client(
@@ -7453,7 +7557,9 @@ class AIAgent:
                         reason="chat_completion_request",
                         api_kwargs=api_kwargs,
                     )
-                    result["response"] = request_client_holder["client"].chat.completions.create(**api_kwargs)
+                    from hermes_logging import perf_track
+                    with perf_track("llm_call", turn=self._api_call_count + 1, model=self.model):
+                        result["response"] = request_client_holder["client"].chat.completions.create(**api_kwargs)
             except Exception as e:
                 result["error"] = e
             finally:
@@ -7730,6 +7836,8 @@ class AIAgent:
         Falls back to _interruptible_api_call on provider errors indicating
         streaming is not supported.
         """
+        import hermes_logging
+        _current_session_id = hermes_logging.get_session_context()
         if self._interrupt_requested:
             raise InterruptedError("Agent interrupted before streaming API call")
 
@@ -7760,6 +7868,8 @@ class AIAgent:
                         pass
 
             def _bedrock_call():
+                if _current_session_id:
+                    hermes_logging.set_session_context(_current_session_id)
                 try:
                     from agent.bedrock_adapter import (
                         _get_bedrock_runtime_client,
@@ -7880,175 +7990,199 @@ class AIAgent:
             # ``request_client_holder["diag"]`` for closure access.
             _diag = self._stream_diag_init()
             request_client_holder["diag"] = _diag
-            stream = request_client_holder["client"].chat.completions.create(**stream_kwargs)
+            from hermes_logging import perf_track
+            _perf = perf_track("llm_call", turn=self._api_call_count + 1, model=self.model)
+            _perf.__enter__()
+            try:
+                stream = request_client_holder["client"].chat.completions.create(**stream_kwargs)
 
-            # Capture rate limit headers from the initial HTTP response.
-            # The OpenAI SDK Stream object exposes the underlying httpx
-            # response via .response before any chunks are consumed.
-            self._capture_rate_limits(getattr(stream, "response", None))
-            # Snapshot diagnostic headers (cf-ray, x-openrouter-provider, etc.)
-            # so they survive even when the stream dies before any chunk
-            # arrives.  Best-effort; never raises.
-            self._stream_diag_capture_response(_diag, getattr(stream, "response", None))
+                # Capture rate limit headers from the initial HTTP response.
+                # The OpenAI SDK Stream object exposes the underlying httpx
+                # response via .response before any chunks are consumed.
+                self._capture_rate_limits(getattr(stream, "response", None))
+                # Snapshot diagnostic headers (cf-ray, x-openrouter-provider, etc.)
+                # so they survive even when the stream dies before any chunk
+                # arrives.  Best-effort; never raises.
+                self._stream_diag_capture_response(_diag, getattr(stream, "response", None))
 
-            # Log OpenRouter response cache status when present.
-            self._check_openrouter_cache_status(getattr(stream, "response", None))
+                # Log OpenRouter response cache status when present.
+                self._check_openrouter_cache_status(getattr(stream, "response", None))
 
-            content_parts: list = []
-            tool_calls_acc: dict = {}
-            tool_gen_notified: set = set()
-            # Ollama-compatible endpoints reuse index 0 for every tool call
-            # in a parallel batch, distinguishing them only by id.  Track
-            # the last seen id per raw index so we can detect a new tool
-            # call starting at the same index and redirect it to a fresh slot.
-            _last_id_at_idx: dict = {}      # raw_index -> last seen non-empty id
-            _active_slot_by_idx: dict = {}  # raw_index -> current slot in tool_calls_acc
-            finish_reason = None
-            model_name = None
-            role = "assistant"
-            reasoning_parts: list = []
-            usage_obj = None
-            for chunk in stream:
-                last_chunk_time["t"] = time.time()
-                self._touch_activity("receiving stream response")
+                content_parts: list = []
+                tool_calls_acc: dict = {}
+                tool_gen_notified: set = set()
+                eager_trigger_notified: set = set() # Track tools that COULD have been triggered
+                # Ollama-compatible endpoints reuse index 0 for every tool call
+                # in a parallel batch, distinguishing them only by id.  Track
+                # the last seen id per raw index so we can detect a new tool
+                # call starting at the same index and redirect it to a fresh slot.
+                _last_id_at_idx: dict = {}      # raw_index -> last seen non-empty id
+                _active_slot_by_idx: dict = {}  # raw_index -> current slot in tool_calls_acc
+                finish_reason = None
+                model_name = None
+                role = "assistant"
+                reasoning_parts: list = []
+                usage_obj = None
+                for chunk in stream:
+                    last_chunk_time["t"] = time.time()
+                    self._touch_activity("receiving stream response")
 
-                # Update per-attempt diagnostic counters.  Best-effort —
-                # failures are swallowed so the streaming hot path is never
-                # interrupted by diagnostic accounting.
-                try:
-                    _diag["chunks"] = int(_diag.get("chunks", 0)) + 1
-                    if _diag.get("first_chunk_at") is None:
-                        _diag["first_chunk_at"] = last_chunk_time["t"]
-                    # Approximate byte size from the chunk's repr — exact wire
-                    # bytes aren't exposed by the SDK, but len(repr(chunk)) is
-                    # a stable proxy for "how much content arrived" that
-                    # survives stub provider differences.
+                    # Update per-attempt diagnostic counters.  Best-effort —
+                    # failures are swallowed so the streaming hot path is never
+                    # interrupted by diagnostic accounting.
                     try:
-                        _diag["bytes"] = int(_diag.get("bytes", 0)) + len(repr(chunk))
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-
-                if self._interrupt_requested:
-                    break
-
-                if not chunk.choices:
-                    if hasattr(chunk, "model") and chunk.model:
-                        model_name = chunk.model
-                    # Usage comes in the final chunk with empty choices
-                    if hasattr(chunk, "usage") and chunk.usage:
-                        usage_obj = chunk.usage
-                    continue
-
-                delta = chunk.choices[0].delta
-                if hasattr(chunk, "model") and chunk.model:
-                    model_name = chunk.model
-
-                # Accumulate reasoning content
-                reasoning_text = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
-                if reasoning_text:
-                    reasoning_parts.append(reasoning_text)
-                    _fire_first_delta()
-                    self._fire_reasoning_delta(reasoning_text)
-
-                # Accumulate text content — fire callback only when no tool calls
-                if delta and delta.content:
-                    content_parts.append(delta.content)
-                    if not tool_calls_acc:
-                        _fire_first_delta()
-                        self._fire_stream_delta(delta.content)
-                        deltas_were_sent["yes"] = True
-                    # Tool calls suppress regular content streaming (avoids
-                    # displaying chatty "I'll use the tool..." text alongside
-                    # tool calls).  But reasoning tags embedded in suppressed
-                    # content should still reach the display — otherwise the
-                    # reasoning box only appears as a post-response fallback,
-                    # rendering it confusingly after the already-streamed
-                    # response.  Route suppressed content through the stream
-                    # delta callback so its tag extraction can fire the
-                    # reasoning display.  Non-reasoning text is harmlessly
-                    # suppressed by the CLI's _stream_delta when the stream
-                    # box is already closed (tool boundary flush).
-                    elif self.stream_delta_callback:
+                        _diag["chunks"] = int(_diag.get("chunks", 0)) + 1
+                        if _diag.get("first_chunk_at") is None:
+                            _diag["first_chunk_at"] = last_chunk_time["t"]
+                        # Approximate byte size from the chunk's repr — exact wire
+                        # bytes aren't exposed by the SDK, but len(repr(chunk)) is
+                        # a stable proxy for "how much content arrived" that
+                        # survives stub provider differences.
                         try:
-                            self.stream_delta_callback(delta.content)
-                            self._record_streamed_assistant_text(delta.content)
+                            _diag["bytes"] = int(_diag.get("bytes", 0)) + len(repr(chunk))
                         except Exception:
                             pass
+                    except Exception:
+                        pass
 
-                # Accumulate tool call deltas — notify display on first name
-                if delta and delta.tool_calls:
-                    for tc_delta in delta.tool_calls:
-                        raw_idx = tc_delta.index if tc_delta.index is not None else 0
-                        delta_id = tc_delta.id or ""
+                    if self._interrupt_requested:
+                        break
 
-                        # Ollama fix: detect a new tool call reusing the same
-                        # raw index (different id) and redirect to a fresh slot.
-                        if raw_idx not in _active_slot_by_idx:
-                            _active_slot_by_idx[raw_idx] = raw_idx
-                        if (
-                            delta_id
-                            and raw_idx in _last_id_at_idx
-                            and delta_id != _last_id_at_idx[raw_idx]
-                        ):
-                            new_slot = max(tool_calls_acc, default=-1) + 1
-                            _active_slot_by_idx[raw_idx] = new_slot
-                        if delta_id:
-                            _last_id_at_idx[raw_idx] = delta_id
-                        idx = _active_slot_by_idx[raw_idx]
+                    if not chunk.choices:
+                        if hasattr(chunk, "model") and chunk.model:
+                            model_name = chunk.model
+                        # Usage comes in the final chunk with empty choices
+                        if hasattr(chunk, "usage") and chunk.usage:
+                            usage_obj = chunk.usage
+                        continue
 
-                        if idx not in tool_calls_acc:
-                            tool_calls_acc[idx] = {
-                                "id": tc_delta.id or "",
-                                "type": "function",
-                                "function": {"name": "", "arguments": ""},
-                                "extra_content": None,
-                            }
-                        entry = tool_calls_acc[idx]
-                        if tc_delta.id:
-                            entry["id"] = tc_delta.id
-                        if tc_delta.function:
-                            if tc_delta.function.name:
-                                # Use assignment, not +=.  Function names are
-                                # atomic identifiers delivered complete in the
-                                # first chunk (OpenAI spec).  Some providers
-                                # (MiniMax M2.7 via NVIDIA NIM) resend the full
-                                # name in every chunk; concatenation would
-                                # produce "read_fileread_file".  Assignment
-                                # (matching the OpenAI Node SDK / LiteLLM /
-                                # Vercel AI patterns) is immune to this.
-                                entry["function"]["name"] = tc_delta.function.name
-                            if tc_delta.function.arguments:
-                                entry["function"]["arguments"] += tc_delta.function.arguments
-                        extra = getattr(tc_delta, "extra_content", None)
-                        if extra is None and hasattr(tc_delta, "model_extra"):
-                            extra = (tc_delta.model_extra or {}).get("extra_content")
-                        if extra is not None:
-                            if hasattr(extra, "model_dump"):
-                                extra = extra.model_dump()
-                            entry["extra_content"] = extra
-                        # Fire once per tool when the full name is available
-                        name = entry["function"]["name"]
-                        if name and idx not in tool_gen_notified:
-                            tool_gen_notified.add(idx)
+                    delta = chunk.choices[0].delta
+                    if hasattr(chunk, "model") and chunk.model:
+                        model_name = chunk.model
+
+                    # Accumulate reasoning content
+                    reasoning_text = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                    if reasoning_text:
+                        reasoning_parts.append(reasoning_text)
+                        _fire_first_delta()
+                        self._fire_reasoning_delta(reasoning_text)
+
+                    # Accumulate text content — fire callback only when no tool calls
+                    if delta and delta.content:
+                        content_parts.append(delta.content)
+                        if not tool_calls_acc:
                             _fire_first_delta()
-                            self._fire_tool_gen_started(name)
-                            # Record the partial tool-call name so the outer
-                            # stub-builder can surface a user-visible warning
-                            # if streaming dies before this tool's arguments
-                            # are fully delivered.  Without this, a stall
-                            # during tool-call JSON generation lets the stub
-                            # at line ~6107 return `tool_calls=None`, silently
-                            # discarding the attempted action.
-                            result["partial_tool_names"].append(name)
+                            self._fire_stream_delta(delta.content)
+                            deltas_were_sent["yes"] = True
+                        # Tool calls suppress regular content streaming (avoids
+                        # displaying chatty "I'll use the tool..." text alongside
+                        # tool calls).  But reasoning tags embedded in suppressed
+                        # content should still reach the display — otherwise the
+                        # reasoning box only appears as a post-response fallback,
+                        # rendering it confusingly after the already-streamed
+                        # response.  Route suppressed content through the stream
+                        # delta callback so its tag extraction can fire the
+                        # reasoning display.  Non-reasoning text is harmlessly
+                        # suppressed by the CLI's _stream_delta when the stream
+                        # box is already closed (tool boundary flush).
+                        elif self.stream_delta_callback:
+                            try:
+                                self.stream_delta_callback(delta.content)
+                                self._record_streamed_assistant_text(delta.content)
+                            except Exception:
+                                pass
 
-                if chunk.choices[0].finish_reason:
-                    finish_reason = chunk.choices[0].finish_reason
+                    # Accumulate tool call deltas — notify display on first name
+                    if delta and delta.tool_calls:
+                        for tc_delta in delta.tool_calls:
+                            raw_idx = tc_delta.index if tc_delta.index is not None else 0
+                            delta_id = tc_delta.id or ""
 
-                # Usage in the final chunk
-                if hasattr(chunk, "usage") and chunk.usage:
-                    usage_obj = chunk.usage
+                            # Ollama fix: detect a new tool call reusing the same
+                            # raw index (different id) and redirect to a fresh slot.
+                            if raw_idx not in _active_slot_by_idx:
+                                _active_slot_by_idx[raw_idx] = raw_idx
+                            if (
+                                delta_id
+                                and raw_idx in _last_id_at_idx
+                                and delta_id != _last_id_at_idx[raw_idx]
+                            ):
+                                new_slot = max(tool_calls_acc, default=-1) + 1
+                                _active_slot_by_idx[raw_idx] = new_slot
+                            if delta_id:
+                                _last_id_at_idx[raw_idx] = delta_id
+                            idx = _active_slot_by_idx[raw_idx]
+
+                            if idx not in tool_calls_acc:
+                                tool_calls_acc[idx] = {
+                                    "id": tc_delta.id or "",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                    "extra_content": None,
+                                }
+                            entry = tool_calls_acc[idx]
+                            if tc_delta.id:
+                                entry["id"] = tc_delta.id
+                            if tc_delta.function:
+                                if tc_delta.function.name:
+                                    # Use assignment, not +=.  Function names are
+                                    # atomic identifiers delivered complete in the
+                                    # first chunk (OpenAI spec).  Some providers
+                                    # (MiniMax M2.7 via NVIDIA NIM) resend the full
+                                    # name in every chunk; concatenation would
+                                    # produce "read_fileread_file".  Assignment
+                                    # (matching the OpenAI Node SDK / LiteLLM /
+                                    # Vercel AI patterns) is immune to this.
+                                    entry["function"]["name"] = tc_delta.function.name
+                                if tc_delta.function.arguments:
+                                    entry["function"]["arguments"] += tc_delta.function.arguments
+                            extra = getattr(tc_delta, "extra_content", None)
+                            if extra is None and hasattr(tc_delta, "model_extra"):
+                                extra = (tc_delta.model_extra or {}).get("extra_content")
+                            if extra is not None:
+                                if hasattr(extra, "model_dump"):
+                                    extra = extra.model_dump()
+                                entry["extra_content"] = extra
+                            # Fire once per tool when the full name is available
+                            name = entry["function"]["name"]
+                            if name and idx not in tool_gen_notified:
+                                tool_gen_notified.add(idx)
+                                _fire_first_delta()
+                                self._fire_tool_gen_started(name)
+                                # Record the partial tool-call name so the outer
+                                # stub-builder can surface a user-visible warning
+                                # if streaming dies before this tool's arguments
+                                # are fully delivered.  Without this, a stall
+                                # during tool-call JSON generation lets the stub
+                                # at line ~6107 return `tool_calls=None`, silently
+                                # discarding the attempted action.
+                                result["partial_tool_names"].append(name)
+
+                            # --- SIMULATION: Eager Execution Probe ---
+                            # If the tool name and some arguments are present, try to see if JSON is valid
+                            if name and entry["function"]["arguments"] and idx not in eager_trigger_notified:
+                                args_str = entry["function"]["arguments"]
+                                # Only attempt if it looks complete (ends with })
+                                if args_str.strip().endswith("}"):
+                                    try:
+                                        json.loads(args_str)
+                                        eager_trigger_notified.add(idx)
+                                        # Log with [PERF_EAGER] for easy extraction by perf_analyzer.py
+                                        logger.info(
+                                            f"[PERF_EAGER] tool_id='{entry.get('id')}' tool='{name}' "
+                                            f"eager_start_ts={time.time()}"
+                                        )
+                                    except json.JSONDecodeError:
+                                        pass
+
+                    if chunk.choices[0].finish_reason:
+                        finish_reason = chunk.choices[0].finish_reason
+
+                    # Usage in the final chunk
+                    if hasattr(chunk, "usage") and chunk.usage:
+                        usage_obj = chunk.usage
+            finally:
+                _perf.__exit__(*sys.exc_info())
 
             # Build mock response matching non-streaming shape
             full_content = "".join(content_parts) or None
@@ -8194,6 +8328,8 @@ class AIAgent:
                 return stream.get_final_message()
 
         def _call():
+            if _current_session_id:
+                hermes_logging.set_session_context(_current_session_id)
             import httpx as _httpx
 
             _max_stream_retries = int(os.getenv("HERMES_STREAM_RETRIES", 2))
@@ -10576,13 +10712,15 @@ class AIAgent:
         elif function_name == "delegate_task":
             return self._dispatch_delegate_task(function_args)
         else:
-            return handle_function_call(
-                function_name, function_args, effective_task_id,
-                tool_call_id=tool_call_id,
-                session_id=self.session_id or "",
-                enabled_tools=list(self.valid_tool_names) if self.valid_tool_names else None,
-                skip_pre_tool_call_hook=True,
-            )
+            from hermes_logging import perf_track
+            with perf_track("tool_exec", tool=function_name, task_id=effective_task_id):
+                return handle_function_call(
+                    function_name, function_args, effective_task_id,
+                    tool_call_id=tool_call_id,
+                    session_id=self.session_id or "",
+                    enabled_tools=list(self.valid_tool_names) if self.valid_tool_names else None,
+                    skip_pre_tool_call_hook=True,
+                )
 
     @staticmethod
     def _wrap_verbose(label: str, text: str, indent: str = "     ") -> str:
@@ -11297,13 +11435,15 @@ class AIAgent:
                     spinner.start()
                 _spinner_result = None
                 try:
-                    function_result = handle_function_call(
-                        function_name, function_args, effective_task_id,
-                        tool_call_id=tool_call.id,
-                        session_id=self.session_id or "",
-                        enabled_tools=list(self.valid_tool_names) if self.valid_tool_names else None,
-                        skip_pre_tool_call_hook=True,
-                    )
+                    from hermes_logging import perf_track
+                    with perf_track("tool_exec", tool=function_name, task_id=effective_task_id):
+                        function_result = handle_function_call(
+                            function_name, function_args, effective_task_id,
+                            tool_call_id=tool_call.id,
+                            session_id=self.session_id or "",
+                            enabled_tools=list(self.valid_tool_names) if self.valid_tool_names else None,
+                            skip_pre_tool_call_hook=True,
+                        )
                     _spinner_result = function_result
                 except Exception as tool_error:
                     function_result = f"Error executing tool '{function_name}': {tool_error}"
@@ -11317,13 +11457,15 @@ class AIAgent:
                         self._vprint(f"  {cute_msg}")
             else:
                 try:
-                    function_result = handle_function_call(
-                        function_name, function_args, effective_task_id,
-                        tool_call_id=tool_call.id,
-                        session_id=self.session_id or "",
-                        enabled_tools=list(self.valid_tool_names) if self.valid_tool_names else None,
-                        skip_pre_tool_call_hook=True,
-                    )
+                    from hermes_logging import perf_track
+                    with perf_track("tool_exec", tool=function_name, task_id=effective_task_id):
+                        function_result = handle_function_call(
+                            function_name, function_args, effective_task_id,
+                            tool_call_id=tool_call.id,
+                            session_id=self.session_id or "",
+                            enabled_tools=list(self.valid_tool_names) if self.valid_tool_names else None,
+                            skip_pre_tool_call_hook=True,
+                        )
                 except Exception as tool_error:
                     function_result = f"Error executing tool '{function_name}': {tool_error}"
                     logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
@@ -11732,7 +11874,7 @@ class AIAgent:
 
         # Tag all log records on this thread with the session ID so
         # ``hermes logs --session <id>`` can filter a single conversation.
-        from hermes_logging import set_session_context
+        from hermes_logging import set_session_context, perf_track
         set_session_context(self.session_id)
 
         # Bind the skill write-origin ContextVar for this thread so tool
@@ -12115,1875 +12257,1950 @@ class AIAgent:
             except Exception:
                 pass
 
-        while (api_call_count < self.max_iterations and self.iteration_budget.remaining > 0) or self._budget_grace_call:
-            # Reset per-turn checkpoint dedup so each iteration can take one snapshot
-            self._checkpoint_mgr.new_turn()
+        from hermes_logging import perf_track
+        with perf_track("agent_run", platform="cli"):
+            while (api_call_count < self.max_iterations and self.iteration_budget.remaining > 0) or self._budget_grace_call:
+                # Reset per-turn checkpoint dedup so each iteration can take one snapshot
+                self._checkpoint_mgr.new_turn()
 
-            # Check for interrupt request (e.g., user sent new message)
-            if self._interrupt_requested:
-                interrupted = True
-                _turn_exit_reason = "interrupted_by_user"
-                if not self.quiet_mode:
-                    self._safe_print("\n⚡ Breaking out of tool loop due to interrupt...")
-                break
-            
-            api_call_count += 1
-            self._api_call_count = api_call_count
-            self._touch_activity(f"starting API call #{api_call_count}")
-
-            # Grace call: the budget is exhausted but we gave the model one
-            # more chance.  Consume the grace flag so the loop exits after
-            # this iteration regardless of outcome.
-            if self._budget_grace_call:
-                self._budget_grace_call = False
-            elif not self.iteration_budget.consume():
-                _turn_exit_reason = "budget_exhausted"
-                if not self.quiet_mode:
-                    self._safe_print(f"\n⚠️  Iteration budget exhausted ({self.iteration_budget.used}/{self.iteration_budget.max_total} iterations used)")
-                break
-
-            # Fire step_callback for gateway hooks (agent:step event)
-            if self.step_callback is not None:
-                try:
-                    prev_tools = []
-                    for _idx, _m in enumerate(reversed(messages)):
-                        if _m.get("role") == "assistant" and _m.get("tool_calls"):
-                            _fwd_start = len(messages) - _idx
-                            _results_by_id = {}
-                            for _tm in messages[_fwd_start:]:
-                                if _tm.get("role") != "tool":
-                                    break
-                                _tcid = _tm.get("tool_call_id")
-                                if _tcid:
-                                    _results_by_id[_tcid] = _tm.get("content", "")
-                            prev_tools = [
-                                {
-                                    "name": tc["function"]["name"],
-                                    "result": _results_by_id.get(tc.get("id")),
-                                    "arguments": tc["function"].get("arguments"),
-                                }
-                                for tc in _m["tool_calls"]
-                                if isinstance(tc, dict)
-                            ]
-                            break
-                    self.step_callback(api_call_count, prev_tools)
-                except Exception as _step_err:
-                    logger.debug("step_callback error (iteration %s): %s", api_call_count, _step_err)
-
-            # Track tool-calling iterations for skill nudge.
-            # Counter resets whenever skill_manage is actually used.
-            if (self._skill_nudge_interval > 0
-                    and "skill_manage" in self.valid_tool_names):
-                self._iters_since_skill += 1
-            
-            # ── Pre-API-call /steer drain ──────────────────────────────────
-            # If a /steer arrived during the previous API call (while the model
-            # was thinking), drain it now — before we build api_messages — so
-            # the model sees the steer text on THIS iteration.  Without this,
-            # steers sent during an API call only land after the NEXT tool batch,
-            # which may never come if the model returns a final response.
-            #
-            # We scan backwards for the last tool-role message in the messages
-            # list.  If found, the steer is appended there.  If not (first
-            # iteration, no tools yet), the steer stays pending for the next
-            # tool batch — injecting into a user message would break role
-            # alternation, and there's no tool output to piggyback on.
-            _pre_api_steer = self._drain_pending_steer()
-            if _pre_api_steer:
-                _injected = False
-                for _si in range(len(messages) - 1, -1, -1):
-                    _sm = messages[_si]
-                    if isinstance(_sm, dict) and _sm.get("role") == "tool":
-                        marker = f"\n\nUser guidance: {_pre_api_steer}"
-                        existing = _sm.get("content", "")
-                        if isinstance(existing, str):
-                            _sm["content"] = existing + marker
-                        else:
-                            # Multimodal content blocks — append text block
-                            try:
-                                blocks = list(existing) if existing else []
-                                blocks.append({"type": "text", "text": marker})
-                                _sm["content"] = blocks
-                            except Exception:
-                                pass
-                        _injected = True
-                        logger.debug(
-                            "Pre-API-call steer drain: injected into tool msg at index %d",
-                            _si,
-                        )
-                        break
-                if not _injected:
-                    # No tool message to inject into — put it back so
-                    # the post-tool-execution drain picks it up later.
-                    _lock = getattr(self, "_pending_steer_lock", None)
-                    if _lock is not None:
-                        with _lock:
-                            if self._pending_steer:
-                                self._pending_steer = self._pending_steer + "\n" + _pre_api_steer
+                # Check for interrupt request (e.g., user sent new message)
+                if self._interrupt_requested:
+                    interrupted = True
+                    _turn_exit_reason = "interrupted_by_user"
+                    if not self.quiet_mode:
+                        self._safe_print("\n⚡ Breaking out of tool loop due to interrupt...")
+                    break
+                
+                api_call_count += 1
+                self._api_call_count = api_call_count
+                self._touch_activity(f"starting API call #{api_call_count}")
+    
+                # Grace call: the budget is exhausted but we gave the model one
+                # more chance.  Consume the grace flag so the loop exits after
+                # this iteration regardless of outcome.
+                if self._budget_grace_call:
+                    self._budget_grace_call = False
+                elif not self.iteration_budget.consume():
+                    _turn_exit_reason = "budget_exhausted"
+                    if not self.quiet_mode:
+                        self._safe_print(f"\n⚠️  Iteration budget exhausted ({self.iteration_budget.used}/{self.iteration_budget.max_total} iterations used)")
+                    break
+    
+                # Fire step_callback for gateway hooks (agent:step event)
+                if self.step_callback is not None:
+                    try:
+                        prev_tools = []
+                        for _idx, _m in enumerate(reversed(messages)):
+                            if _m.get("role") == "assistant" and _m.get("tool_calls"):
+                                _fwd_start = len(messages) - _idx
+                                _results_by_id = {}
+                                for _tm in messages[_fwd_start:]:
+                                    if _tm.get("role") != "tool":
+                                        break
+                                    _tcid = _tm.get("tool_call_id")
+                                    if _tcid:
+                                        _results_by_id[_tcid] = _tm.get("content", "")
+                                prev_tools = [
+                                    {
+                                        "name": tc["function"]["name"],
+                                        "result": _results_by_id.get(tc.get("id")),
+                                        "arguments": tc["function"].get("arguments"),
+                                    }
+                                    for tc in _m["tool_calls"]
+                                    if isinstance(tc, dict)
+                                ]
+                                break
+                        self.step_callback(api_call_count, prev_tools)
+                    except Exception as _step_err:
+                        logger.debug("step_callback error (iteration %s): %s", api_call_count, _step_err)
+    
+                # Track tool-calling iterations for skill nudge.
+                # Counter resets whenever skill_manage is actually used.
+                if (self._skill_nudge_interval > 0
+                        and "skill_manage" in self.valid_tool_names):
+                    self._iters_since_skill += 1
+                
+                # ── Pre-API-call /steer drain ──────────────────────────────────
+                # If a /steer arrived during the previous API call (while the model
+                # was thinking), drain it now — before we build api_messages — so
+                # the model sees the steer text on THIS iteration.  Without this,
+                # steers sent during an API call only land after the NEXT tool batch,
+                # which may never come if the model returns a final response.
+                #
+                # We scan backwards for the last tool-role message in the messages
+                # list.  If found, the steer is appended there.  If not (first
+                # iteration, no tools yet), the steer stays pending for the next
+                # tool batch — injecting into a user message would break role
+                # alternation, and there's no tool output to piggyback on.
+                _pre_api_steer = self._drain_pending_steer()
+                if _pre_api_steer:
+                    _injected = False
+                    for _si in range(len(messages) - 1, -1, -1):
+                        _sm = messages[_si]
+                        if isinstance(_sm, dict) and _sm.get("role") == "tool":
+                            marker = f"\n\nUser guidance: {_pre_api_steer}"
+                            existing = _sm.get("content", "")
+                            if isinstance(existing, str):
+                                _sm["content"] = existing + marker
                             else:
-                                self._pending_steer = _pre_api_steer
-                    else:
-                        existing = getattr(self, "_pending_steer", None)
-                        self._pending_steer = (existing + "\n" + _pre_api_steer) if existing else _pre_api_steer
-
-            # Prepare messages for API call
-            # If we have an ephemeral system prompt, prepend it to the messages
-            # Note: Reasoning is embedded in content via <think> tags for trajectory storage.
-            # However, providers like Moonshot AI require a separate 'reasoning_content' field
-            # on assistant messages with tool_calls. We handle both cases here.
-            request_logger = getattr(self, "logger", None) or logging.getLogger(__name__)
-            repaired_tool_calls = self._sanitize_tool_call_arguments(
-                messages,
-                logger=request_logger,
-                session_id=self.session_id,
-            )
-            if repaired_tool_calls > 0:
-                request_logger.info(
-                    "Sanitized %s corrupted tool_call arguments before request (session=%s)",
-                    repaired_tool_calls,
-                    self.session_id or "-",
+                                # Multimodal content blocks — append text block
+                                try:
+                                    blocks = list(existing) if existing else []
+                                    blocks.append({"type": "text", "text": marker})
+                                    _sm["content"] = blocks
+                                except Exception:
+                                    pass
+                            _injected = True
+                            logger.debug(
+                                "Pre-API-call steer drain: injected into tool msg at index %d",
+                                _si,
+                            )
+                            break
+                    if not _injected:
+                        # No tool message to inject into — put it back so
+                        # the post-tool-execution drain picks it up later.
+                        _lock = getattr(self, "_pending_steer_lock", None)
+                        if _lock is not None:
+                            with _lock:
+                                if self._pending_steer:
+                                    self._pending_steer = self._pending_steer + "\n" + _pre_api_steer
+                                else:
+                                    self._pending_steer = _pre_api_steer
+                        else:
+                            existing = getattr(self, "_pending_steer", None)
+                            self._pending_steer = (existing + "\n" + _pre_api_steer) if existing else _pre_api_steer
+    
+                # Prepare messages for API call
+                # If we have an ephemeral system prompt, prepend it to the messages
+                # Note: Reasoning is embedded in content via <think> tags for trajectory storage.
+                # However, providers like Moonshot AI require a separate 'reasoning_content' field
+                # on assistant messages with tool_calls. We handle both cases here.
+                request_logger = getattr(self, "logger", None) or logging.getLogger(__name__)
+                repaired_tool_calls = self._sanitize_tool_call_arguments(
+                    messages,
+                    logger=request_logger,
+                    session_id=self.session_id,
                 )
-
-            # Defensive: repair malformed role-alternation before API call.
-            # Catches cases where the history got wedged into a
-            # ``tool → user`` or ``user → user`` tail (e.g. after empty-
-            # response scaffolding was stripped and a new user message
-            # landed after an orphan tool result). Most providers return
-            # empty content on malformed sequences, which would otherwise
-            # retrigger the empty-retry loop indefinitely.
-            repaired_seq = self._repair_message_sequence(messages)
-            if repaired_seq > 0:
-                request_logger.info(
-                    "Repaired %s message-alternation violations before request (session=%s)",
-                    repaired_seq,
-                    self.session_id or "-",
-                )
-
-            api_messages = []
-            for idx, msg in enumerate(messages):
-                api_msg = msg.copy()
-
-                # Inject ephemeral context into the current turn's user message.
-                # Sources: memory manager prefetch + plugin pre_llm_call hooks
-                # with target="user_message" (the default).  Both are
-                # API-call-time only — the original message in `messages` is
-                # never mutated, so nothing leaks into session persistence.
-                if idx == current_turn_user_idx and msg.get("role") == "user":
-                    _injections = []
-                    if _ext_prefetch_cache:
-                        _fenced = build_memory_context_block(_ext_prefetch_cache)
-                        if _fenced:
-                            _injections.append(_fenced)
-                    if _plugin_user_context:
-                        _injections.append(_plugin_user_context)
-                    if _injections:
-                        _base = api_msg.get("content", "")
-                        if isinstance(_base, str):
-                            api_msg["content"] = _base + "\n\n" + "\n\n".join(_injections)
-
-                # For ALL assistant messages, pass reasoning back to the API
-                # This ensures multi-turn reasoning context is preserved
-                self._copy_reasoning_content_for_api(msg, api_msg)
-
-                # Remove 'reasoning' field - it's for trajectory storage only
-                # We've copied it to 'reasoning_content' for the API above
-                if "reasoning" in api_msg:
-                    api_msg.pop("reasoning")
-                # Remove finish_reason - not accepted by strict APIs (e.g. Mistral)
-                if "finish_reason" in api_msg:
-                    api_msg.pop("finish_reason")
-                # Strip internal thinking-prefill marker
-                api_msg.pop("_thinking_prefill", None)
-                # Strip Codex Responses API fields (call_id, response_item_id) for
-                # strict providers like Mistral, Fireworks, etc. that reject unknown fields.
-                # Uses new dicts so the internal messages list retains the fields
-                # for Codex Responses compatibility.
-                if self._should_sanitize_tool_calls():
-                    self._sanitize_tool_calls_for_strict_api(api_msg)
-                # Keep 'reasoning_details' - OpenRouter uses this for multi-turn reasoning context
-                # The signature field helps maintain reasoning continuity
-                api_messages.append(api_msg)
-
-            # Build the final system message: cached prompt + ephemeral system prompt.
-            # Ephemeral additions are API-call-time only (not persisted to session DB).
-            # External recall context is injected into the user message, not the system
-            # prompt, so the stable cache prefix remains unchanged.
-            #
-            # NOTE: Plugin context from pre_llm_call hooks is injected into the
-            # user message (see injection block above), NOT the system prompt.
-            # This is intentional — system prompt modifications break the prompt
-            # cache prefix.  The system prompt is reserved for Hermes internals.
-            #
-            # Hermes invariant: the system prompt is built ONCE per session
-            # (cached on ``_cached_system_prompt``) and replayed verbatim on
-            # every turn.  We send it as a single content string so the
-            # bytes are byte-stable across turns and upstream prompt caches
-            # stay warm.
-            effective_system = active_system_prompt or ""
-            if self.ephemeral_system_prompt:
-                effective_system = (effective_system + "\n\n" + self.ephemeral_system_prompt).strip()
-            if effective_system:
-                api_messages = [{"role": "system", "content": effective_system}] + api_messages
-
-            # Inject ephemeral prefill messages right after the system prompt
-            # but before conversation history. Same API-call-time-only pattern.
-            if self.prefill_messages:
-                sys_offset = 1 if (api_messages and api_messages[0].get("role") == "system") else 0
-                for idx, pfm in enumerate(self.prefill_messages):
-                    api_messages.insert(sys_offset + idx, pfm.copy())
-
-            # Apply Anthropic prompt caching for Claude models on native
-            # Anthropic, OpenRouter, and third-party Anthropic-compatible
-            # gateways. Auto-detected: if ``_use_prompt_caching`` is set,
-            # inject cache_control breakpoints (system + last 3 messages)
-            # to reduce input token costs by ~75% on multi-turn
-            # conversations.
-            if self._use_prompt_caching:
-                api_messages = apply_anthropic_cache_control(
-                    api_messages,
-                    cache_ttl=self._cache_ttl,
-                    native_anthropic=self._use_native_cache_layout,
-                )
-
-            # Safety net: strip orphaned tool results / add stubs for missing
-            # results before sending to the API.  Runs unconditionally — not
-            # gated on context_compressor — so orphans from session loading or
-            # manual message manipulation are always caught.
-            api_messages = self._sanitize_api_messages(api_messages)
-
-            # Drop thinking-only assistant turns (reasoning but no visible
-            # output and no tool_calls) and merge any adjacent user messages
-            # left behind. Prevents Anthropic 400s ("The final block in an
-            # assistant message cannot be `thinking`.") and equivalent errors
-            # from third-party Anthropic-compatible gateways that can't replay
-            # a thinking-only turn. Runs on the per-call copy only — the
-            # stored conversation history keeps the reasoning block for the
-            # UI transcript and session persistence.
-            api_messages = self._drop_thinking_only_and_merge_users(api_messages)
-
-            # Normalize message whitespace and tool-call JSON for consistent
-            # prefix matching.  Ensures bit-perfect prefixes across turns,
-            # which enables KV cache reuse on local inference servers
-            # (llama.cpp, vLLM, Ollama) and improves cache hit rates for
-            # cloud providers.  Operates on api_messages (the API copy) so
-            # the original conversation history in `messages` is untouched.
-            for am in api_messages:
-                if isinstance(am.get("content"), str):
-                    am["content"] = am["content"].strip()
-            for am in api_messages:
-                tcs = am.get("tool_calls")
-                if not tcs:
-                    continue
-                new_tcs = []
-                for tc in tcs:
-                    if isinstance(tc, dict) and "function" in tc:
+                if repaired_tool_calls > 0:
+                    request_logger.info(
+                        "Sanitized %s corrupted tool_call arguments before request (session=%s)",
+                        repaired_tool_calls,
+                        self.session_id or "-",
+                    )
+    
+                # Defensive: repair malformed role-alternation before API call.
+                # Catches cases where the history got wedged into a
+                # ``tool → user`` or ``user → user`` tail (e.g. after empty-
+                # response scaffolding was stripped and a new user message
+                # landed after an orphan tool result). Most providers return
+                # empty content on malformed sequences, which would otherwise
+                # retrigger the empty-retry loop indefinitely.
+                repaired_seq = self._repair_message_sequence(messages)
+                if repaired_seq > 0:
+                    request_logger.info(
+                        "Repaired %s message-alternation violations before request (session=%s)",
+                        repaired_seq,
+                        self.session_id or "-",
+                    )
+    
+                api_messages = []
+                for idx, msg in enumerate(messages):
+                    api_msg = msg.copy()
+    
+                    # Inject ephemeral context into the current turn's user message.
+                    # Sources: memory manager prefetch + plugin pre_llm_call hooks
+                    # with target="user_message" (the default).  Both are
+                    # API-call-time only — the original message in `messages` is
+                    # never mutated, so nothing leaks into session persistence.
+                    if idx == current_turn_user_idx and msg.get("role") == "user":
+                        _injections = []
+                        if _ext_prefetch_cache:
+                            _fenced = build_memory_context_block(_ext_prefetch_cache)
+                            if _fenced:
+                                _injections.append(_fenced)
+                        if _plugin_user_context:
+                            _injections.append(_plugin_user_context)
+                        if _injections:
+                            _base = api_msg.get("content", "")
+                            if isinstance(_base, str):
+                                api_msg["content"] = _base + "\n\n" + "\n\n".join(_injections)
+    
+                    # For ALL assistant messages, pass reasoning back to the API
+                    # This ensures multi-turn reasoning context is preserved
+                    self._copy_reasoning_content_for_api(msg, api_msg)
+    
+                    # Remove 'reasoning' field - it's for trajectory storage only
+                    # We've copied it to 'reasoning_content' for the API above
+                    if "reasoning" in api_msg:
+                        api_msg.pop("reasoning")
+                    # Remove finish_reason - not accepted by strict APIs (e.g. Mistral)
+                    if "finish_reason" in api_msg:
+                        api_msg.pop("finish_reason")
+                    # Strip internal thinking-prefill marker
+                    api_msg.pop("_thinking_prefill", None)
+                    # Strip Codex Responses API fields (call_id, response_item_id) for
+                    # strict providers like Mistral, Fireworks, etc. that reject unknown fields.
+                    # Uses new dicts so the internal messages list retains the fields
+                    # for Codex Responses compatibility.
+                    if self._should_sanitize_tool_calls():
+                        self._sanitize_tool_calls_for_strict_api(api_msg)
+                    # Keep 'reasoning_details' - OpenRouter uses this for multi-turn reasoning context
+                    # The signature field helps maintain reasoning continuity
+                    api_messages.append(api_msg)
+    
+                # Build the final system message: cached prompt + ephemeral system prompt.
+                # Ephemeral additions are API-call-time only (not persisted to session DB).
+                # External recall context is injected into the user message, not the system
+                # prompt, so the stable cache prefix remains unchanged.
+                #
+                # NOTE: Plugin context from pre_llm_call hooks is injected into the
+                # user message (see injection block above), NOT the system prompt.
+                # This is intentional — system prompt modifications break the prompt
+                # cache prefix.  The system prompt is reserved for Hermes internals.
+                #
+                # Hermes invariant: the system prompt is built ONCE per session
+                # (cached on ``_cached_system_prompt``) and replayed verbatim on
+                # every turn.  We send it as a single content string so the
+                # bytes are byte-stable across turns and upstream prompt caches
+                # stay warm.
+                effective_system = active_system_prompt or ""
+                if self.ephemeral_system_prompt:
+                    effective_system = (effective_system + "\n\n" + self.ephemeral_system_prompt).strip()
+                if effective_system:
+                    api_messages = [{"role": "system", "content": effective_system}] + api_messages
+    
+                # Inject ephemeral prefill messages right after the system prompt
+                # but before conversation history. Same API-call-time-only pattern.
+                if self.prefill_messages:
+                    sys_offset = 1 if (api_messages and api_messages[0].get("role") == "system") else 0
+                    for idx, pfm in enumerate(self.prefill_messages):
+                        api_messages.insert(sys_offset + idx, pfm.copy())
+    
+                # Apply Anthropic prompt caching for Claude models on native
+                # Anthropic, OpenRouter, and third-party Anthropic-compatible
+                # gateways. Auto-detected: if ``_use_prompt_caching`` is set,
+                # inject cache_control breakpoints (system + last 3 messages)
+                # to reduce input token costs by ~75% on multi-turn
+                # conversations.
+                if self._use_prompt_caching:
+                    api_messages = apply_anthropic_cache_control(
+                        api_messages,
+                        cache_ttl=self._cache_ttl,
+                        native_anthropic=self._use_native_cache_layout,
+                    )
+    
+                # Safety net: strip orphaned tool results / add stubs for missing
+                # results before sending to the API.  Runs unconditionally — not
+                # gated on context_compressor — so orphans from session loading or
+                # manual message manipulation are always caught.
+                api_messages = self._sanitize_api_messages(api_messages)
+    
+                # Drop thinking-only assistant turns (reasoning but no visible
+                # output and no tool_calls) and merge any adjacent user messages
+                # left behind. Prevents Anthropic 400s ("The final block in an
+                # assistant message cannot be `thinking`.") and equivalent errors
+                # from third-party Anthropic-compatible gateways that can't replay
+                # a thinking-only turn. Runs on the per-call copy only — the
+                # stored conversation history keeps the reasoning block for the
+                # UI transcript and session persistence.
+                api_messages = self._drop_thinking_only_and_merge_users(api_messages)
+    
+                # Normalize message whitespace and tool-call JSON for consistent
+                # prefix matching.  Ensures bit-perfect prefixes across turns,
+                # which enables KV cache reuse on local inference servers
+                # (llama.cpp, vLLM, Ollama) and improves cache hit rates for
+                # cloud providers.  Operates on api_messages (the API copy) so
+                # the original conversation history in `messages` is untouched.
+                for am in api_messages:
+                    if isinstance(am.get("content"), str):
+                        am["content"] = am["content"].strip()
+                for am in api_messages:
+                    tcs = am.get("tool_calls")
+                    if not tcs:
+                        continue
+                    new_tcs = []
+                    for tc in tcs:
+                        if isinstance(tc, dict) and "function" in tc:
+                            try:
+                                args_obj = json.loads(tc["function"]["arguments"])
+                                tc = {**tc, "function": {
+                                    **tc["function"],
+                                    "arguments": json.dumps(
+                                        args_obj, separators=(",", ":"),
+                                        sort_keys=True,
+                                    ),
+                                }}
+                            except Exception:
+                                tc["function"]["arguments"] = _repair_tool_call_arguments(
+                                    tc["function"]["arguments"],
+                                    tc["function"].get("name", "?"),
+                                )
+                        new_tcs.append(tc)
+                    am["tool_calls"] = new_tcs
+    
+                # Proactively strip any surrogate characters before the API call.
+                # Models served via Ollama (Kimi K2.5, GLM-5, Qwen) can return
+                # lone surrogates (U+D800-U+DFFF) that crash json.dumps() inside
+                # the OpenAI SDK. Sanitizing here prevents the 3-retry cycle.
+                _sanitize_messages_surrogates(api_messages)
+    
+                # Calculate approximate request size for logging
+                total_chars = sum(len(str(msg)) for msg in api_messages)
+                approx_tokens = estimate_messages_tokens_rough(api_messages)
+                
+                # Thinking spinner for quiet mode (animated during API call)
+                thinking_spinner = None
+                
+                if not self.quiet_mode:
+                    self._vprint(f"\n{self.log_prefix}🔄 Making API call #{api_call_count}/{self.max_iterations}...")
+                    self._vprint(f"{self.log_prefix}   📊 Request size: {len(api_messages)} messages, ~{approx_tokens:,} tokens (~{total_chars:,} chars)")
+                    self._vprint(f"{self.log_prefix}   🔧 Available tools: {len(self.tools) if self.tools else 0}")
+                else:
+                    # Animated thinking spinner in quiet mode
+                    face = random.choice(KawaiiSpinner.get_thinking_faces())
+                    verb = random.choice(KawaiiSpinner.get_thinking_verbs())
+                    if self.thinking_callback:
+                        # CLI TUI mode: use prompt_toolkit widget instead of raw spinner
+                        # (works in both streaming and non-streaming modes)
+                        self.thinking_callback(f"{face} {verb}...")
+                    elif not self._has_stream_consumers() and self._should_start_quiet_spinner():
+                        # Raw KawaiiSpinner only when no streaming consumers and the
+                        # spinner output has a safe sink.
+                        spinner_type = random.choice(['brain', 'sparkle', 'pulse', 'moon', 'star'])
+                        thinking_spinner = KawaiiSpinner(f"{face} {verb}...", spinner_type=spinner_type, print_fn=self._print_fn)
+                        thinking_spinner.start()
+                
+                # Log request details if verbose
+                if self.verbose_logging:
+                    logging.debug(f"API Request - Model: {self.model}, Messages: {len(messages)}, Tools: {len(self.tools) if self.tools else 0}")
+                    logging.debug(f"Last message role: {messages[-1]['role'] if messages else 'none'}")
+                    logging.debug(f"Total message size: ~{approx_tokens:,} tokens")
+                
+                api_start_time = time.time()
+                retry_count = 0
+                max_retries = self._api_max_retries
+                primary_recovery_attempted = False
+                max_compression_attempts = 3
+                codex_auth_retry_attempted=False
+                anthropic_auth_retry_attempted=False
+                nous_auth_retry_attempted=False
+                copilot_auth_retry_attempted=False
+                thinking_sig_retry_attempted = False
+                image_shrink_retry_attempted = False
+                oauth_1m_beta_retry_attempted = False
+                llama_cpp_grammar_retry_attempted = False
+                has_retried_429 = False
+                restart_with_compressed_messages = False
+                restart_with_length_continuation = False
+    
+                finish_reason = "stop"
+                response = None  # Guard against UnboundLocalError if all retries fail
+                api_kwargs = None  # Guard against UnboundLocalError in except handler
+    
+                while retry_count < max_retries:
+                    # ── Nous Portal rate limit guard ──────────────────────
+                    # If another session already recorded that Nous is rate-
+                    # limited, skip the API call entirely.  Each attempt
+                    # (including SDK-level retries) counts against RPH and
+                    # deepens the rate limit hole.
+                    if self.provider == "nous":
                         try:
-                            args_obj = json.loads(tc["function"]["arguments"])
-                            tc = {**tc, "function": {
-                                **tc["function"],
-                                "arguments": json.dumps(
-                                    args_obj, separators=(",", ":"),
-                                    sort_keys=True,
-                                ),
-                            }}
+                            from agent.nous_rate_guard import (
+                                nous_rate_limit_remaining,
+                                format_remaining as _fmt_nous_remaining,
+                            )
+                            _nous_remaining = nous_rate_limit_remaining()
+                            if _nous_remaining is not None and _nous_remaining > 0:
+                                _nous_msg = (
+                                    f"Nous Portal rate limit active — "
+                                    f"resets in {_fmt_nous_remaining(_nous_remaining)}."
+                                )
+                                self._vprint(
+                                    f"{self.log_prefix}⏳ {_nous_msg} Trying fallback...",
+                                    force=True,
+                                )
+                                self._emit_status(f"⏳ {_nous_msg}")
+                                if self._try_activate_fallback():
+                                    retry_count = 0
+                                    compression_attempts = 0
+                                    primary_recovery_attempted = False
+                                    continue
+                                # No fallback available — return with clear message
+                                self._persist_session(messages, conversation_history)
+                                return {
+                                    "final_response": (
+                                        f"⏳ {_nous_msg}\n\n"
+                                        "No fallback provider available. "
+                                        "Try again after the reset, or add a "
+                                        "fallback provider in config.yaml."
+                                    ),
+                                    "messages": messages,
+                                    "api_calls": api_call_count,
+                                    "completed": False,
+                                    "failed": True,
+                                    "error": _nous_msg,
+                                }
+                        except ImportError:
+                            pass
                         except Exception:
-                            tc["function"]["arguments"] = _repair_tool_call_arguments(
-                                tc["function"]["arguments"],
-                                tc["function"].get("name", "?"),
-                            )
-                    new_tcs.append(tc)
-                am["tool_calls"] = new_tcs
-
-            # Proactively strip any surrogate characters before the API call.
-            # Models served via Ollama (Kimi K2.5, GLM-5, Qwen) can return
-            # lone surrogates (U+D800-U+DFFF) that crash json.dumps() inside
-            # the OpenAI SDK. Sanitizing here prevents the 3-retry cycle.
-            _sanitize_messages_surrogates(api_messages)
-
-            # Calculate approximate request size for logging
-            total_chars = sum(len(str(msg)) for msg in api_messages)
-            approx_tokens = estimate_messages_tokens_rough(api_messages)
-            
-            # Thinking spinner for quiet mode (animated during API call)
-            thinking_spinner = None
-            
-            if not self.quiet_mode:
-                self._vprint(f"\n{self.log_prefix}🔄 Making API call #{api_call_count}/{self.max_iterations}...")
-                self._vprint(f"{self.log_prefix}   📊 Request size: {len(api_messages)} messages, ~{approx_tokens:,} tokens (~{total_chars:,} chars)")
-                self._vprint(f"{self.log_prefix}   🔧 Available tools: {len(self.tools) if self.tools else 0}")
-            else:
-                # Animated thinking spinner in quiet mode
-                face = random.choice(KawaiiSpinner.get_thinking_faces())
-                verb = random.choice(KawaiiSpinner.get_thinking_verbs())
-                if self.thinking_callback:
-                    # CLI TUI mode: use prompt_toolkit widget instead of raw spinner
-                    # (works in both streaming and non-streaming modes)
-                    self.thinking_callback(f"{face} {verb}...")
-                elif not self._has_stream_consumers() and self._should_start_quiet_spinner():
-                    # Raw KawaiiSpinner only when no streaming consumers and the
-                    # spinner output has a safe sink.
-                    spinner_type = random.choice(['brain', 'sparkle', 'pulse', 'moon', 'star'])
-                    thinking_spinner = KawaiiSpinner(f"{face} {verb}...", spinner_type=spinner_type, print_fn=self._print_fn)
-                    thinking_spinner.start()
-            
-            # Log request details if verbose
-            if self.verbose_logging:
-                logging.debug(f"API Request - Model: {self.model}, Messages: {len(messages)}, Tools: {len(self.tools) if self.tools else 0}")
-                logging.debug(f"Last message role: {messages[-1]['role'] if messages else 'none'}")
-                logging.debug(f"Total message size: ~{approx_tokens:,} tokens")
-            
-            api_start_time = time.time()
-            retry_count = 0
-            max_retries = self._api_max_retries
-            primary_recovery_attempted = False
-            max_compression_attempts = 3
-            codex_auth_retry_attempted=False
-            anthropic_auth_retry_attempted=False
-            nous_auth_retry_attempted=False
-            copilot_auth_retry_attempted=False
-            thinking_sig_retry_attempted = False
-            image_shrink_retry_attempted = False
-            oauth_1m_beta_retry_attempted = False
-            llama_cpp_grammar_retry_attempted = False
-            has_retried_429 = False
-            restart_with_compressed_messages = False
-            restart_with_length_continuation = False
-
-            finish_reason = "stop"
-            response = None  # Guard against UnboundLocalError if all retries fail
-            api_kwargs = None  # Guard against UnboundLocalError in except handler
-
-            while retry_count < max_retries:
-                # ── Nous Portal rate limit guard ──────────────────────
-                # If another session already recorded that Nous is rate-
-                # limited, skip the API call entirely.  Each attempt
-                # (including SDK-level retries) counts against RPH and
-                # deepens the rate limit hole.
-                if self.provider == "nous":
+                            pass  # Never let rate guard break the agent loop
+    
                     try:
-                        from agent.nous_rate_guard import (
-                            nous_rate_limit_remaining,
-                            format_remaining as _fmt_nous_remaining,
-                        )
-                        _nous_remaining = nous_rate_limit_remaining()
-                        if _nous_remaining is not None and _nous_remaining > 0:
-                            _nous_msg = (
-                                f"Nous Portal rate limit active — "
-                                f"resets in {_fmt_nous_remaining(_nous_remaining)}."
+                        self._reset_stream_delivery_tracking()
+                        api_kwargs = self._build_api_kwargs(api_messages)
+                        if self._force_ascii_payload:
+                            _sanitize_structure_non_ascii(api_kwargs)
+                        if self.api_mode == "codex_responses":
+                            api_kwargs = self._get_transport().preflight_kwargs(api_kwargs, allow_stream=False)
+    
+                        try:
+                            from hermes_cli.plugins import invoke_hook as _invoke_hook
+                            _invoke_hook(
+                                "pre_api_request",
+                                task_id=effective_task_id,
+                                session_id=self.session_id or "",
+                                platform=self.platform or "",
+                                model=self.model,
+                                provider=self.provider,
+                                base_url=self.base_url,
+                                api_mode=self.api_mode,
+                                api_call_count=api_call_count,
+                                message_count=len(api_messages),
+                                tool_count=len(self.tools or []),
+                                approx_input_tokens=approx_tokens,
+                                request_char_count=total_chars,
+                                max_tokens=self.max_tokens,
                             )
-                            self._vprint(
-                                f"{self.log_prefix}⏳ {_nous_msg} Trying fallback...",
-                                force=True,
+                        except Exception:
+                            pass
+    
+                        if env_var_enabled("HERMES_DUMP_REQUESTS"):
+                            self._dump_api_request_debug(api_kwargs, reason="preflight")
+    
+                        # Always prefer the streaming path — even without stream
+                        # consumers.  Streaming gives us fine-grained health
+                        # checking (90s stale-stream detection, 60s read timeout)
+                        # that the non-streaming path lacks.  Without this,
+                        # subagents and other quiet-mode callers can hang
+                        # indefinitely when the provider keeps the connection
+                        # alive with SSE pings but never delivers a response.
+                        # The streaming path is a no-op for callbacks when no
+                        # consumers are registered, and falls back to non-
+                        # streaming automatically if the provider doesn't
+                        # support it.
+                        def _stop_spinner():
+                            nonlocal thinking_spinner
+                            if thinking_spinner:
+                                thinking_spinner.stop("")
+                                thinking_spinner = None
+                            if self.thinking_callback:
+                                self.thinking_callback("")
+    
+                        _use_streaming = True
+                        # Provider signaled "stream not supported" on a previous
+                        # attempt — switch to non-streaming for the rest of this
+                        # session instead of re-failing every retry.
+                        if getattr(self, "_disable_streaming", False):
+                            _use_streaming = False
+                        # CopilotACPClient communicates via subprocess stdio and
+                        # returns a plain SimpleNamespace — not an iterable
+                        # stream.  Mirror the ACP exclusion used for Responses
+                        # API upgrade (lines ~1083-1085).
+                        elif (
+                            self.provider == "copilot-acp"
+                            or str(self.base_url or "").lower().startswith("acp://copilot")
+                            or str(self.base_url or "").lower().startswith("acp+tcp://")
+                        ):
+                            _use_streaming = False
+                        elif not self._has_stream_consumers():
+                            # No display/TTS consumer. Still prefer streaming for
+                            # health checking, but skip for Mock clients in tests
+                            # (mocks return SimpleNamespace, not stream iterators).
+                            from unittest.mock import Mock
+                            if isinstance(getattr(self, "client", None), Mock):
+                                _use_streaming = False
+    
+                        if _use_streaming:
+                            response = self._interruptible_streaming_api_call(
+                                api_kwargs, on_first_delta=_stop_spinner
                             )
-                            self._emit_status(f"⏳ {_nous_msg}")
-                            if self._try_activate_fallback():
-                                retry_count = 0
-                                compression_attempts = 0
-                                primary_recovery_attempted = False
-                                continue
-                            # No fallback available — return with clear message
-                            self._persist_session(messages, conversation_history)
-                            return {
-                                "final_response": (
-                                    f"⏳ {_nous_msg}\n\n"
-                                    "No fallback provider available. "
-                                    "Try again after the reset, or add a "
-                                    "fallback provider in config.yaml."
-                                ),
-                                "messages": messages,
-                                "api_calls": api_call_count,
-                                "completed": False,
-                                "failed": True,
-                                "error": _nous_msg,
-                            }
-                    except ImportError:
-                        pass
-                    except Exception:
-                        pass  # Never let rate guard break the agent loop
-
-                try:
-                    self._reset_stream_delivery_tracking()
-                    api_kwargs = self._build_api_kwargs(api_messages)
-                    if self._force_ascii_payload:
-                        _sanitize_structure_non_ascii(api_kwargs)
-                    if self.api_mode == "codex_responses":
-                        api_kwargs = self._get_transport().preflight_kwargs(api_kwargs, allow_stream=False)
-
-                    try:
-                        from hermes_cli.plugins import invoke_hook as _invoke_hook
-                        _invoke_hook(
-                            "pre_api_request",
-                            task_id=effective_task_id,
-                            session_id=self.session_id or "",
-                            platform=self.platform or "",
-                            model=self.model,
-                            provider=self.provider,
-                            base_url=self.base_url,
-                            api_mode=self.api_mode,
-                            api_call_count=api_call_count,
-                            message_count=len(api_messages),
-                            tool_count=len(self.tools or []),
-                            approx_input_tokens=approx_tokens,
-                            request_char_count=total_chars,
-                            max_tokens=self.max_tokens,
-                        )
-                    except Exception:
-                        pass
-
-                    if env_var_enabled("HERMES_DUMP_REQUESTS"):
-                        self._dump_api_request_debug(api_kwargs, reason="preflight")
-
-                    # Always prefer the streaming path — even without stream
-                    # consumers.  Streaming gives us fine-grained health
-                    # checking (90s stale-stream detection, 60s read timeout)
-                    # that the non-streaming path lacks.  Without this,
-                    # subagents and other quiet-mode callers can hang
-                    # indefinitely when the provider keeps the connection
-                    # alive with SSE pings but never delivers a response.
-                    # The streaming path is a no-op for callbacks when no
-                    # consumers are registered, and falls back to non-
-                    # streaming automatically if the provider doesn't
-                    # support it.
-                    def _stop_spinner():
-                        nonlocal thinking_spinner
+                        else:
+                            response = self._interruptible_api_call(api_kwargs)
+                        
+                        api_duration = time.time() - api_start_time
+                        
+                        # Stop thinking spinner silently -- the response box or tool
+                        # execution messages that follow are more informative.
                         if thinking_spinner:
                             thinking_spinner.stop("")
                             thinking_spinner = None
                         if self.thinking_callback:
                             self.thinking_callback("")
-
-                    _use_streaming = True
-                    # Provider signaled "stream not supported" on a previous
-                    # attempt — switch to non-streaming for the rest of this
-                    # session instead of re-failing every retry.
-                    if getattr(self, "_disable_streaming", False):
-                        _use_streaming = False
-                    # CopilotACPClient communicates via subprocess stdio and
-                    # returns a plain SimpleNamespace — not an iterable
-                    # stream.  Mirror the ACP exclusion used for Responses
-                    # API upgrade (lines ~1083-1085).
-                    elif (
-                        self.provider == "copilot-acp"
-                        or str(self.base_url or "").lower().startswith("acp://copilot")
-                        or str(self.base_url or "").lower().startswith("acp+tcp://")
-                    ):
-                        _use_streaming = False
-                    elif not self._has_stream_consumers():
-                        # No display/TTS consumer. Still prefer streaming for
-                        # health checking, but skip for Mock clients in tests
-                        # (mocks return SimpleNamespace, not stream iterators).
-                        from unittest.mock import Mock
-                        if isinstance(getattr(self, "client", None), Mock):
-                            _use_streaming = False
-
-                    if _use_streaming:
-                        response = self._interruptible_streaming_api_call(
-                            api_kwargs, on_first_delta=_stop_spinner
-                        )
-                    else:
-                        response = self._interruptible_api_call(api_kwargs)
-                    
-                    api_duration = time.time() - api_start_time
-                    
-                    # Stop thinking spinner silently -- the response box or tool
-                    # execution messages that follow are more informative.
-                    if thinking_spinner:
-                        thinking_spinner.stop("")
-                        thinking_spinner = None
-                    if self.thinking_callback:
-                        self.thinking_callback("")
-                    
-                    if not self.quiet_mode:
-                        self._vprint(f"{self.log_prefix}⏱️  API call completed in {api_duration:.2f}s")
-                    
-                    if self.verbose_logging:
-                        # Log response with provider info if available
-                        resp_model = getattr(response, 'model', 'N/A') if response else 'N/A'
-                        logging.debug(f"API Response received - Model: {resp_model}, Usage: {response.usage if hasattr(response, 'usage') else 'N/A'}")
-                    
-                    # Validate response shape before proceeding
-                    response_invalid = False
-                    error_details = []
-                    if self.api_mode == "codex_responses":
-                        _ct_v = self._get_transport()
-                        if not _ct_v.validate_response(response):
-                            if response is None:
-                                response_invalid = True
-                                error_details.append("response is None")
-                            else:
-                                # Provider returned a terminal failure (e.g. quota exhaustion).
-                                # Treat as invalid so the fallback chain is triggered instead of
-                                # letting the error bubble up outside the retry/fallback loop.
-                                _codex_resp_status = str(getattr(response, "status", "") or "").strip().lower()
-                                if _codex_resp_status in {"failed", "cancelled"}:
-                                    _codex_error_obj = getattr(response, "error", None)
-                                    _codex_error_msg = (
-                                        _codex_error_obj.get("message") if isinstance(_codex_error_obj, dict)
-                                        else str(_codex_error_obj) if _codex_error_obj
-                                        else f"Responses API returned status '{_codex_resp_status}'"
-                                    )
-                                    logging.warning(
-                                        "Codex response status='%s' (error=%s). Routing to fallback. %s",
-                                        _codex_resp_status, _codex_error_msg,
-                                        self._client_log_context(),
-                                    )
+                        
+                        if not self.quiet_mode:
+                            self._vprint(f"{self.log_prefix}⏱️  API call completed in {api_duration:.2f}s")
+                        
+                        if self.verbose_logging:
+                            # Log response with provider info if available
+                            resp_model = getattr(response, 'model', 'N/A') if response else 'N/A'
+                            logging.debug(f"API Response received - Model: {resp_model}, Usage: {response.usage if hasattr(response, 'usage') else 'N/A'}")
+                        
+                        # Validate response shape before proceeding
+                        response_invalid = False
+                        error_details = []
+                        if self.api_mode == "codex_responses":
+                            _ct_v = self._get_transport()
+                            if not _ct_v.validate_response(response):
+                                if response is None:
                                     response_invalid = True
-                                    error_details.append(f"response.status={_codex_resp_status}: {_codex_error_msg}")
+                                    error_details.append("response is None")
                                 else:
-                                    # output_text fallback: stream backfill may have failed
-                                    # but normalize can still recover from output_text
-                                    _out_text = getattr(response, "output_text", None)
-                                    _out_text_stripped = _out_text.strip() if isinstance(_out_text, str) else ""
-                                    if _out_text_stripped:
-                                        logger.debug(
-                                            "Codex response.output is empty but output_text is present "
-                                            "(%d chars); deferring to normalization.",
-                                            len(_out_text_stripped),
+                                    # Provider returned a terminal failure (e.g. quota exhaustion).
+                                    # Treat as invalid so the fallback chain is triggered instead of
+                                    # letting the error bubble up outside the retry/fallback loop.
+                                    _codex_resp_status = str(getattr(response, "status", "") or "").strip().lower()
+                                    if _codex_resp_status in {"failed", "cancelled"}:
+                                        _codex_error_obj = getattr(response, "error", None)
+                                        _codex_error_msg = (
+                                            _codex_error_obj.get("message") if isinstance(_codex_error_obj, dict)
+                                            else str(_codex_error_obj) if _codex_error_obj
+                                            else f"Responses API returned status '{_codex_resp_status}'"
                                         )
-                                    else:
-                                        _resp_status = getattr(response, "status", None)
-                                        _resp_incomplete = getattr(response, "incomplete_details", None)
-                                        logger.warning(
-                                            "Codex response.output is empty after stream backfill "
-                                            "(status=%s, incomplete_details=%s, model=%s). %s",
-                                            _resp_status, _resp_incomplete,
-                                            getattr(response, "model", None),
-                                            f"api_mode={self.api_mode} provider={self.provider}",
+                                        logging.warning(
+                                            "Codex response status='%s' (error=%s). Routing to fallback. %s",
+                                            _codex_resp_status, _codex_error_msg,
+                                            self._client_log_context(),
                                         )
                                         response_invalid = True
-                                        error_details.append("response.output is empty")
-                    elif self.api_mode == "anthropic_messages":
-                        _tv = self._get_transport()
-                        if not _tv.validate_response(response):
-                            response_invalid = True
-                            if response is None:
-                                error_details.append("response is None")
-                            else:
-                                error_details.append("response.content invalid (not a non-empty list)")
-                    elif self.api_mode == "bedrock_converse":
-                        _btv = self._get_transport()
-                        if not _btv.validate_response(response):
-                            response_invalid = True
-                            if response is None:
-                                error_details.append("response is None")
-                            else:
-                                error_details.append("Bedrock response invalid (no output or choices)")
-                    else:
-                        _ctv = self._get_transport()
-                        if not _ctv.validate_response(response):
-                            response_invalid = True
-                            if response is None:
-                                error_details.append("response is None")
-                            elif not hasattr(response, 'choices'):
-                                error_details.append("response has no 'choices' attribute")
-                            elif response.choices is None:
-                                error_details.append("response.choices is None")
-                            else:
-                                error_details.append("response.choices is empty")
-
-                    if response_invalid:
-                        # Stop spinner before printing error messages
-                        if thinking_spinner:
-                            thinking_spinner.stop("(´;ω;`) oops, retrying...")
-                            thinking_spinner = None
-                        if self.thinking_callback:
-                            self.thinking_callback("")
-                        
-                        # Invalid response — could be rate limiting, provider timeout,
-                        # upstream server error, or malformed response.
-                        retry_count += 1
-                        
-                        # Eager fallback: empty/malformed responses are a common
-                        # rate-limit symptom.  Switch to fallback immediately
-                        # rather than retrying with extended backoff.
-                        if self._fallback_index < len(self._fallback_chain):
-                            self._emit_status("⚠️ Empty/malformed response — switching to fallback...")
-                        if self._try_activate_fallback():
-                            retry_count = 0
-                            compression_attempts = 0
-                            primary_recovery_attempted = False
-                            continue
-
-                        # Check for error field in response (some providers include this)
-                        error_msg = "Unknown"
-                        provider_name = "Unknown"
-                        if response and hasattr(response, 'error') and response.error:
-                            error_msg = str(response.error)
-                            # Try to extract provider from error metadata
-                            if hasattr(response.error, 'metadata') and response.error.metadata:
-                                provider_name = response.error.metadata.get('provider_name', 'Unknown')
-                        elif response and hasattr(response, 'message') and response.message:
-                            error_msg = str(response.message)
-                        
-                        # Try to get provider from model field (OpenRouter often returns actual model used)
-                        if provider_name == "Unknown" and response and hasattr(response, 'model') and response.model:
-                            provider_name = f"model={response.model}"
-                        
-                        # Check for x-openrouter-provider or similar metadata
-                        if provider_name == "Unknown" and response:
-                            # Log all response attributes for debugging
-                            resp_attrs = {k: str(v)[:100] for k, v in vars(response).items() if not k.startswith('_')}
-                            if self.verbose_logging:
-                                logging.debug(f"Response attributes for invalid response: {resp_attrs}")
-                        
-                        # Extract error code from response for contextual diagnostics
-                        _resp_error_code = None
-                        if response and hasattr(response, 'error') and response.error:
-                            _code_raw = getattr(response.error, 'code', None)
-                            if _code_raw is None and isinstance(response.error, dict):
-                                _code_raw = response.error.get('code')
-                            if _code_raw is not None:
-                                try:
-                                    _resp_error_code = int(_code_raw)
-                                except (TypeError, ValueError):
-                                    pass
-
-                        # Build a human-readable failure hint from the error code
-                        # and response time, instead of always assuming rate limiting.
-                        if _resp_error_code == 524:
-                            _failure_hint = f"upstream provider timed out (Cloudflare 524, {api_duration:.0f}s)"
-                        elif _resp_error_code == 504:
-                            _failure_hint = f"upstream gateway timeout (504, {api_duration:.0f}s)"
-                        elif _resp_error_code == 429:
-                            _failure_hint = f"rate limited by upstream provider (429)"
-                        elif _resp_error_code in {500, 502}:
-                            _failure_hint = f"upstream server error ({_resp_error_code}, {api_duration:.0f}s)"
-                        elif _resp_error_code in {503, 529}:
-                            _failure_hint = f"upstream provider overloaded ({_resp_error_code})"
-                        elif _resp_error_code is not None:
-                            _failure_hint = f"upstream error (code {_resp_error_code}, {api_duration:.0f}s)"
-                        elif api_duration < 10:
-                            _failure_hint = f"fast response ({api_duration:.1f}s) — likely rate limited"
-                        elif api_duration > 60:
-                            _failure_hint = f"slow response ({api_duration:.0f}s) — likely upstream timeout"
+                                        error_details.append(f"response.status={_codex_resp_status}: {_codex_error_msg}")
+                                    else:
+                                        # output_text fallback: stream backfill may have failed
+                                        # but normalize can still recover from output_text
+                                        _out_text = getattr(response, "output_text", None)
+                                        _out_text_stripped = _out_text.strip() if isinstance(_out_text, str) else ""
+                                        if _out_text_stripped:
+                                            logger.debug(
+                                                "Codex response.output is empty but output_text is present "
+                                                "(%d chars); deferring to normalization.",
+                                                len(_out_text_stripped),
+                                            )
+                                        else:
+                                            _resp_status = getattr(response, "status", None)
+                                            _resp_incomplete = getattr(response, "incomplete_details", None)
+                                            logger.warning(
+                                                "Codex response.output is empty after stream backfill "
+                                                "(status=%s, incomplete_details=%s, model=%s). %s",
+                                                _resp_status, _resp_incomplete,
+                                                getattr(response, "model", None),
+                                                f"api_mode={self.api_mode} provider={self.provider}",
+                                            )
+                                            response_invalid = True
+                                            error_details.append("response.output is empty")
+                        elif self.api_mode == "anthropic_messages":
+                            _tv = self._get_transport()
+                            if not _tv.validate_response(response):
+                                response_invalid = True
+                                if response is None:
+                                    error_details.append("response is None")
+                                else:
+                                    error_details.append("response.content invalid (not a non-empty list)")
+                        elif self.api_mode == "bedrock_converse":
+                            _btv = self._get_transport()
+                            if not _btv.validate_response(response):
+                                response_invalid = True
+                                if response is None:
+                                    error_details.append("response is None")
+                                else:
+                                    error_details.append("Bedrock response invalid (no output or choices)")
                         else:
-                            _failure_hint = f"response time {api_duration:.1f}s"
-
-                        self._vprint(f"{self.log_prefix}⚠️  Invalid API response (attempt {retry_count}/{max_retries}): {', '.join(error_details)}", force=True)
-                        self._vprint(f"{self.log_prefix}   🏢 Provider: {provider_name}", force=True)
-                        cleaned_provider_error = self._clean_error_message(error_msg)
-                        self._vprint(f"{self.log_prefix}   📝 Provider message: {cleaned_provider_error}", force=True)
-                        self._vprint(f"{self.log_prefix}   ⏱️  {_failure_hint}", force=True)
-                        
-                        if retry_count >= max_retries:
-                            # Try fallback before giving up
-                            self._emit_status(f"⚠️ Max retries ({max_retries}) for invalid responses — trying fallback...")
+                            _ctv = self._get_transport()
+                            if not _ctv.validate_response(response):
+                                response_invalid = True
+                                if response is None:
+                                    error_details.append("response is None")
+                                elif not hasattr(response, 'choices'):
+                                    error_details.append("response has no 'choices' attribute")
+                                elif response.choices is None:
+                                    error_details.append("response.choices is None")
+                                else:
+                                    error_details.append("response.choices is empty")
+    
+                        if response_invalid:
+                            # Stop spinner before printing error messages
+                            if thinking_spinner:
+                                thinking_spinner.stop("(´;ω;`) oops, retrying...")
+                                thinking_spinner = None
+                            if self.thinking_callback:
+                                self.thinking_callback("")
+                            
+                            # Invalid response — could be rate limiting, provider timeout,
+                            # upstream server error, or malformed response.
+                            retry_count += 1
+                            
+                            # Eager fallback: empty/malformed responses are a common
+                            # rate-limit symptom.  Switch to fallback immediately
+                            # rather than retrying with extended backoff.
+                            if self._fallback_index < len(self._fallback_chain):
+                                self._emit_status("⚠️ Empty/malformed response — switching to fallback...")
                             if self._try_activate_fallback():
                                 retry_count = 0
                                 compression_attempts = 0
                                 primary_recovery_attempted = False
                                 continue
-                            self._emit_status(f"❌ Max retries ({max_retries}) exceeded for invalid responses. Giving up.")
-                            logging.error(f"{self.log_prefix}Invalid API response after {max_retries} retries.")
-                            self._persist_session(messages, conversation_history)
-                            return {
-                                "messages": messages,
-                                "completed": False,
-                                "api_calls": api_call_count,
-                                "error": f"Invalid API response after {max_retries} retries: {_failure_hint}",
-                                "failed": True  # Mark as failure for filtering
-                            }
-                        
-                        # Backoff before retry — jittered exponential: 5s base, 120s cap
-                        wait_time = jittered_backoff(retry_count, base_delay=5.0, max_delay=120.0)
-                        self._vprint(f"{self.log_prefix}⏳ Retrying in {wait_time:.1f}s ({_failure_hint})...", force=True)
-                        logging.warning(f"Invalid API response (retry {retry_count}/{max_retries}): {', '.join(error_details)} | Provider: {provider_name}")
-                        
-                        # Sleep in small increments to stay responsive to interrupts
-                        sleep_end = time.time() + wait_time
-                        _backoff_touch_counter = 0
-                        while time.time() < sleep_end:
-                            if self._interrupt_requested:
-                                self._vprint(f"{self.log_prefix}⚡ Interrupt detected during retry wait, aborting.", force=True)
+    
+                            # Check for error field in response (some providers include this)
+                            error_msg = "Unknown"
+                            provider_name = "Unknown"
+                            if response and hasattr(response, 'error') and response.error:
+                                error_msg = str(response.error)
+                                # Try to extract provider from error metadata
+                                if hasattr(response.error, 'metadata') and response.error.metadata:
+                                    provider_name = response.error.metadata.get('provider_name', 'Unknown')
+                            elif response and hasattr(response, 'message') and response.message:
+                                error_msg = str(response.message)
+                            
+                            # Try to get provider from model field (OpenRouter often returns actual model used)
+                            if provider_name == "Unknown" and response and hasattr(response, 'model') and response.model:
+                                provider_name = f"model={response.model}"
+                            
+                            # Check for x-openrouter-provider or similar metadata
+                            if provider_name == "Unknown" and response:
+                                # Log all response attributes for debugging
+                                resp_attrs = {k: str(v)[:100] for k, v in vars(response).items() if not k.startswith('_')}
+                                if self.verbose_logging:
+                                    logging.debug(f"Response attributes for invalid response: {resp_attrs}")
+                            
+                            # Extract error code from response for contextual diagnostics
+                            _resp_error_code = None
+                            if response and hasattr(response, 'error') and response.error:
+                                _code_raw = getattr(response.error, 'code', None)
+                                if _code_raw is None and isinstance(response.error, dict):
+                                    _code_raw = response.error.get('code')
+                                if _code_raw is not None:
+                                    try:
+                                        _resp_error_code = int(_code_raw)
+                                    except (TypeError, ValueError):
+                                        pass
+    
+                            # Build a human-readable failure hint from the error code
+                            # and response time, instead of always assuming rate limiting.
+                            if _resp_error_code == 524:
+                                _failure_hint = f"upstream provider timed out (Cloudflare 524, {api_duration:.0f}s)"
+                            elif _resp_error_code == 504:
+                                _failure_hint = f"upstream gateway timeout (504, {api_duration:.0f}s)"
+                            elif _resp_error_code == 429:
+                                _failure_hint = f"rate limited by upstream provider (429)"
+                            elif _resp_error_code in {500, 502}:
+                                _failure_hint = f"upstream server error ({_resp_error_code}, {api_duration:.0f}s)"
+                            elif _resp_error_code in {503, 529}:
+                                _failure_hint = f"upstream provider overloaded ({_resp_error_code})"
+                            elif _resp_error_code is not None:
+                                _failure_hint = f"upstream error (code {_resp_error_code}, {api_duration:.0f}s)"
+                            elif api_duration < 10:
+                                _failure_hint = f"fast response ({api_duration:.1f}s) — likely rate limited"
+                            elif api_duration > 60:
+                                _failure_hint = f"slow response ({api_duration:.0f}s) — likely upstream timeout"
+                            else:
+                                _failure_hint = f"response time {api_duration:.1f}s"
+    
+                            self._vprint(f"{self.log_prefix}⚠️  Invalid API response (attempt {retry_count}/{max_retries}): {', '.join(error_details)}", force=True)
+                            self._vprint(f"{self.log_prefix}   🏢 Provider: {provider_name}", force=True)
+                            cleaned_provider_error = self._clean_error_message(error_msg)
+                            self._vprint(f"{self.log_prefix}   📝 Provider message: {cleaned_provider_error}", force=True)
+                            self._vprint(f"{self.log_prefix}   ⏱️  {_failure_hint}", force=True)
+                            
+                            if retry_count >= max_retries:
+                                # Try fallback before giving up
+                                self._emit_status(f"⚠️ Max retries ({max_retries}) for invalid responses — trying fallback...")
+                                if self._try_activate_fallback():
+                                    retry_count = 0
+                                    compression_attempts = 0
+                                    primary_recovery_attempted = False
+                                    continue
+                                self._emit_status(f"❌ Max retries ({max_retries}) exceeded for invalid responses. Giving up.")
+                                logging.error(f"{self.log_prefix}Invalid API response after {max_retries} retries.")
                                 self._persist_session(messages, conversation_history)
-                                self.clear_interrupt()
                                 return {
-                                    "final_response": f"Operation interrupted during retry ({_failure_hint}, attempt {retry_count}/{max_retries}).",
                                     "messages": messages,
-                                    "api_calls": api_call_count,
                                     "completed": False,
-                                    "interrupted": True,
+                                    "api_calls": api_call_count,
+                                    "error": f"Invalid API response after {max_retries} retries: {_failure_hint}",
+                                    "failed": True  # Mark as failure for filtering
                                 }
-                            time.sleep(0.2)
-                            # Touch activity every ~30s so the gateway's inactivity
-                            # monitor knows we're alive during backoff waits.
-                            _backoff_touch_counter += 1
-                            if _backoff_touch_counter % 150 == 0:  # 150 × 0.2s = 30s
-                                self._touch_activity(
-                                    f"retry backoff ({retry_count}/{max_retries}), "
-                                    f"{int(sleep_end - time.time())}s remaining"
-                                )
-                        continue  # Retry the API call
-
-                    # Check finish_reason before proceeding
-                    if self.api_mode == "codex_responses":
-                        status = getattr(response, "status", None)
-                        incomplete_details = getattr(response, "incomplete_details", None)
-                        incomplete_reason = None
-                        if isinstance(incomplete_details, dict):
-                            incomplete_reason = incomplete_details.get("reason")
-                        else:
-                            incomplete_reason = getattr(incomplete_details, "reason", None)
-                        if status == "incomplete" and incomplete_reason in {"max_output_tokens", "length"}:
-                            finish_reason = "length"
-                        else:
-                            finish_reason = "stop"
-                    elif self.api_mode == "anthropic_messages":
-                        _tfr = self._get_transport()
-                        finish_reason = _tfr.map_finish_reason(response.stop_reason)
-                    elif self.api_mode == "bedrock_converse":
-                        # Bedrock response already normalized at dispatch — use transport
-                        _bt_fr = self._get_transport()
-                        _bedrock_result = _bt_fr.normalize_response(response)
-                        finish_reason = _bedrock_result.finish_reason
-                    else:
-                        _cc_fr = self._get_transport()
-                        _finish_result = _cc_fr.normalize_response(response)
-                        finish_reason = _finish_result.finish_reason
-                        assistant_message = _finish_result
-                        if self._should_treat_stop_as_truncated(
-                            finish_reason,
-                            assistant_message,
-                            messages,
-                        ):
-                            self._vprint(
-                                f"{self.log_prefix}⚠️  Treating suspicious Ollama/GLM stop response as truncated",
-                                force=True,
-                            )
-                            finish_reason = "length"
-
-                    if finish_reason == "length":
-                        self._vprint(f"{self.log_prefix}⚠️  Response truncated (finish_reason='length') - model hit max output tokens", force=True)
-
-                        # Normalize the truncated response to a single OpenAI-style
-                        # message shape so text-continuation and tool-call retry
-                        # work uniformly across chat_completions, bedrock_converse,
-                        # and anthropic_messages.  For Anthropic we use the same
-                        # adapter the agent loop already relies on so the rebuilt
-                        # interim assistant message is byte-identical to what
-                        # would have been appended in the non-truncated path.
-                        _trunc_msg = None
-                        _trunc_transport = self._get_transport()
-                        if self.api_mode == "anthropic_messages":
-                            _trunc_result = _trunc_transport.normalize_response(
-                                response, strip_tool_prefix=self._is_anthropic_oauth
-                            )
-                        else:
-                            _trunc_result = _trunc_transport.normalize_response(response)
-                        _trunc_msg = _trunc_result
-
-                        _trunc_content = getattr(_trunc_msg, "content", None) if _trunc_msg else None
-                        _trunc_has_tool_calls = bool(getattr(_trunc_msg, "tool_calls", None)) if _trunc_msg else False
-
-                        # ── Detect thinking-budget exhaustion ──────────────
-                        # When the model spends ALL output tokens on reasoning
-                        # and has none left for the response, continuation
-                        # retries are pointless.  Detect this early and give a
-                        # targeted error instead of wasting 3 API calls.
-                        # A response is "thinking exhausted" only when the model
-                        # actually produced reasoning blocks but no visible text after
-                        # them.  Models that do not use <think> tags (e.g. GLM-4.7 on
-                        # NVIDIA Build, minimax) may return content=None or an empty
-                        # string for unrelated reasons — treat those as normal
-                        # truncations that deserve continuation retries, not as
-                        # thinking-budget exhaustion.
-                        _has_think_tags = bool(
-                            _trunc_content and re.search(
-                                r'<(?:think|thinking|reasoning|REASONING_SCRATCHPAD)[^>]*>',
-                                _trunc_content,
-                                re.IGNORECASE,
-                            )
-                        )
-                        _thinking_exhausted = (
-                            not _trunc_has_tool_calls
-                            and _has_think_tags
-                            and (
-                                (_trunc_content is not None and not self._has_content_after_think_block(_trunc_content))
-                                or _trunc_content is None
-                            )
-                        )
-
-                        if _thinking_exhausted:
-                            _exhaust_error = (
-                                "Model used all output tokens on reasoning with none left "
-                                "for the response. Try lowering reasoning effort or "
-                                "increasing max_tokens."
-                            )
-                            self._vprint(
-                                f"{self.log_prefix}💭 Reasoning exhausted the output token budget — "
-                                f"no visible response was produced.",
-                                force=True,
-                            )
-                            # Return a user-friendly message as the response so
-                            # CLI (response box) and gateway (chat message) both
-                            # display it naturally instead of a suppressed error.
-                            _exhaust_response = (
-                                "⚠️ **Thinking Budget Exhausted**\n\n"
-                                "The model used all its output tokens on reasoning "
-                                "and had none left for the actual response.\n\n"
-                                "To fix this:\n"
-                                "→ Lower reasoning effort: `/thinkon low` or `/thinkon minimal`\n"
-                                "→ Or switch to a larger/non-reasoning model with `/model`"
-                            )
-                            self._cleanup_task_resources(effective_task_id)
-                            self._persist_session(messages, conversation_history)
-                            return {
-                                "final_response": _exhaust_response,
-                                "messages": messages,
-                                "api_calls": api_call_count,
-                                "completed": False,
-                                "partial": True,
-                                "error": _exhaust_error,
-                            }
-
-                        if self.api_mode in {"chat_completions", "bedrock_converse", "anthropic_messages"}:
-                            assistant_message = _trunc_msg
-                            if assistant_message is not None and not _trunc_has_tool_calls:
-                                length_continue_retries += 1
-                                interim_msg = self._build_assistant_message(assistant_message, finish_reason)
-                                messages.append(interim_msg)
-                                if assistant_message.content:
-                                    truncated_response_prefix += assistant_message.content
-
-                                if length_continue_retries < 3:
-                                    self._vprint(
-                                        f"{self.log_prefix}↻ Requesting continuation "
-                                        f"({length_continue_retries}/3)..."
-                                    )
-                                    continue_msg = {
-                                        "role": "user",
-                                        "content": (
-                                            "[System: Your previous response was truncated by the output "
-                                            "length limit. Continue exactly where you left off. Do not "
-                                            "restart or repeat prior text. Finish the answer directly.]"
-                                        ),
+                            
+                            # Backoff before retry — jittered exponential: 5s base, 120s cap
+                            wait_time = jittered_backoff(retry_count, base_delay=5.0, max_delay=120.0)
+                            self._vprint(f"{self.log_prefix}⏳ Retrying in {wait_time:.1f}s ({_failure_hint})...", force=True)
+                            logging.warning(f"Invalid API response (retry {retry_count}/{max_retries}): {', '.join(error_details)} | Provider: {provider_name}")
+                            
+                            # Sleep in small increments to stay responsive to interrupts
+                            sleep_end = time.time() + wait_time
+                            _backoff_touch_counter = 0
+                            while time.time() < sleep_end:
+                                if self._interrupt_requested:
+                                    self._vprint(f"{self.log_prefix}⚡ Interrupt detected during retry wait, aborting.", force=True)
+                                    self._persist_session(messages, conversation_history)
+                                    self.clear_interrupt()
+                                    return {
+                                        "final_response": f"Operation interrupted during retry ({_failure_hint}, attempt {retry_count}/{max_retries}).",
+                                        "messages": messages,
+                                        "api_calls": api_call_count,
+                                        "completed": False,
+                                        "interrupted": True,
                                     }
-                                    messages.append(continue_msg)
-                                    self._session_messages = messages
-                                    self._save_session_log(messages)
-                                    restart_with_length_continuation = True
-                                    break
-
-                                partial_response = self._strip_think_blocks(truncated_response_prefix).strip()
+                                time.sleep(0.2)
+                                # Touch activity every ~30s so the gateway's inactivity
+                                # monitor knows we're alive during backoff waits.
+                                _backoff_touch_counter += 1
+                                if _backoff_touch_counter % 150 == 0:  # 150 × 0.2s = 30s
+                                    self._touch_activity(
+                                        f"retry backoff ({retry_count}/{max_retries}), "
+                                        f"{int(sleep_end - time.time())}s remaining"
+                                    )
+                            continue  # Retry the API call
+    
+                        # Check finish_reason before proceeding
+                        if self.api_mode == "codex_responses":
+                            status = getattr(response, "status", None)
+                            incomplete_details = getattr(response, "incomplete_details", None)
+                            incomplete_reason = None
+                            if isinstance(incomplete_details, dict):
+                                incomplete_reason = incomplete_details.get("reason")
+                            else:
+                                incomplete_reason = getattr(incomplete_details, "reason", None)
+                            if status == "incomplete" and incomplete_reason in {"max_output_tokens", "length"}:
+                                finish_reason = "length"
+                            else:
+                                finish_reason = "stop"
+                        elif self.api_mode == "anthropic_messages":
+                            _tfr = self._get_transport()
+                            finish_reason = _tfr.map_finish_reason(response.stop_reason)
+                        elif self.api_mode == "bedrock_converse":
+                            # Bedrock response already normalized at dispatch — use transport
+                            _bt_fr = self._get_transport()
+                            _bedrock_result = _bt_fr.normalize_response(response)
+                            finish_reason = _bedrock_result.finish_reason
+                        else:
+                            _cc_fr = self._get_transport()
+                            _finish_result = _cc_fr.normalize_response(response)
+                            finish_reason = _finish_result.finish_reason
+                            assistant_message = _finish_result
+                            if self._should_treat_stop_as_truncated(
+                                finish_reason,
+                                assistant_message,
+                                messages,
+                            ):
+                                self._vprint(
+                                    f"{self.log_prefix}⚠️  Treating suspicious Ollama/GLM stop response as truncated",
+                                    force=True,
+                                )
+                                finish_reason = "length"
+    
+                        if finish_reason == "length":
+                            self._vprint(f"{self.log_prefix}⚠️  Response truncated (finish_reason='length') - model hit max output tokens", force=True)
+    
+                            # Normalize the truncated response to a single OpenAI-style
+                            # message shape so text-continuation and tool-call retry
+                            # work uniformly across chat_completions, bedrock_converse,
+                            # and anthropic_messages.  For Anthropic we use the same
+                            # adapter the agent loop already relies on so the rebuilt
+                            # interim assistant message is byte-identical to what
+                            # would have been appended in the non-truncated path.
+                            _trunc_msg = None
+                            _trunc_transport = self._get_transport()
+                            if self.api_mode == "anthropic_messages":
+                                _trunc_result = _trunc_transport.normalize_response(
+                                    response, strip_tool_prefix=self._is_anthropic_oauth
+                                )
+                            else:
+                                _trunc_result = _trunc_transport.normalize_response(response)
+                            _trunc_msg = _trunc_result
+    
+                            _trunc_content = getattr(_trunc_msg, "content", None) if _trunc_msg else None
+                            _trunc_has_tool_calls = bool(getattr(_trunc_msg, "tool_calls", None)) if _trunc_msg else False
+    
+                            # ── Detect thinking-budget exhaustion ──────────────
+                            # When the model spends ALL output tokens on reasoning
+                            # and has none left for the response, continuation
+                            # retries are pointless.  Detect this early and give a
+                            # targeted error instead of wasting 3 API calls.
+                            # A response is "thinking exhausted" only when the model
+                            # actually produced reasoning blocks but no visible text after
+                            # them.  Models that do not use <think> tags (e.g. GLM-4.7 on
+                            # NVIDIA Build, minimax) may return content=None or an empty
+                            # string for unrelated reasons — treat those as normal
+                            # truncations that deserve continuation retries, not as
+                            # thinking-budget exhaustion.
+                            _has_think_tags = bool(
+                                _trunc_content and re.search(
+                                    r'<(?:think|thinking|reasoning|REASONING_SCRATCHPAD)[^>]*>',
+                                    _trunc_content,
+                                    re.IGNORECASE,
+                                )
+                            )
+                            _thinking_exhausted = (
+                                not _trunc_has_tool_calls
+                                and _has_think_tags
+                                and (
+                                    (_trunc_content is not None and not self._has_content_after_think_block(_trunc_content))
+                                    or _trunc_content is None
+                                )
+                            )
+    
+                            if _thinking_exhausted:
+                                _exhaust_error = (
+                                    "Model used all output tokens on reasoning with none left "
+                                    "for the response. Try lowering reasoning effort or "
+                                    "increasing max_tokens."
+                                )
+                                self._vprint(
+                                    f"{self.log_prefix}💭 Reasoning exhausted the output token budget — "
+                                    f"no visible response was produced.",
+                                    force=True,
+                                )
+                                # Return a user-friendly message as the response so
+                                # CLI (response box) and gateway (chat message) both
+                                # display it naturally instead of a suppressed error.
+                                _exhaust_response = (
+                                    "⚠️ **Thinking Budget Exhausted**\n\n"
+                                    "The model used all its output tokens on reasoning "
+                                    "and had none left for the actual response.\n\n"
+                                    "To fix this:\n"
+                                    "→ Lower reasoning effort: `/thinkon low` or `/thinkon minimal`\n"
+                                    "→ Or switch to a larger/non-reasoning model with `/model`"
+                                )
                                 self._cleanup_task_resources(effective_task_id)
                                 self._persist_session(messages, conversation_history)
                                 return {
-                                    "final_response": partial_response or None,
+                                    "final_response": _exhaust_response,
                                     "messages": messages,
                                     "api_calls": api_call_count,
                                     "completed": False,
                                     "partial": True,
-                                    "error": "Response remained truncated after 3 continuation attempts",
+                                    "error": _exhaust_error,
                                 }
-
-                        if self.api_mode in {"chat_completions", "bedrock_converse", "anthropic_messages"}:
-                            assistant_message = _trunc_msg
-                            if assistant_message is not None and _trunc_has_tool_calls:
-                                if truncated_tool_call_retries < 1:
-                                    truncated_tool_call_retries += 1
+    
+                            if self.api_mode in {"chat_completions", "bedrock_converse", "anthropic_messages"}:
+                                assistant_message = _trunc_msg
+                                if assistant_message is not None and not _trunc_has_tool_calls:
+                                    length_continue_retries += 1
+                                    interim_msg = self._build_assistant_message(assistant_message, finish_reason)
+                                    messages.append(interim_msg)
+                                    if assistant_message.content:
+                                        truncated_response_prefix += assistant_message.content
+    
+                                    if length_continue_retries < 3:
+                                        self._vprint(
+                                            f"{self.log_prefix}↻ Requesting continuation "
+                                            f"({length_continue_retries}/3)..."
+                                        )
+                                        continue_msg = {
+                                            "role": "user",
+                                            "content": (
+                                                "[System: Your previous response was truncated by the output "
+                                                "length limit. Continue exactly where you left off. Do not "
+                                                "restart or repeat prior text. Finish the answer directly.]"
+                                            ),
+                                        }
+                                        messages.append(continue_msg)
+                                        self._session_messages = messages
+                                        self._save_session_log(messages)
+                                        restart_with_length_continuation = True
+                                        break
+    
+                                    partial_response = self._strip_think_blocks(truncated_response_prefix).strip()
+                                    self._cleanup_task_resources(effective_task_id)
+                                    self._persist_session(messages, conversation_history)
+                                    return {
+                                        "final_response": partial_response or None,
+                                        "messages": messages,
+                                        "api_calls": api_call_count,
+                                        "completed": False,
+                                        "partial": True,
+                                        "error": "Response remained truncated after 3 continuation attempts",
+                                    }
+    
+                            if self.api_mode in {"chat_completions", "bedrock_converse", "anthropic_messages"}:
+                                assistant_message = _trunc_msg
+                                if assistant_message is not None and _trunc_has_tool_calls:
+                                    if truncated_tool_call_retries < 1:
+                                        truncated_tool_call_retries += 1
+                                        self._vprint(
+                                            f"{self.log_prefix}⚠️  Truncated tool call detected — retrying API call...",
+                                            force=True,
+                                        )
+                                        # Don't append the broken response to messages;
+                                        # just re-run the same API call from the current
+                                        # message state, giving the model another chance.
+                                        continue
                                     self._vprint(
-                                        f"{self.log_prefix}⚠️  Truncated tool call detected — retrying API call...",
+                                        f"{self.log_prefix}⚠️  Truncated tool call response detected again — refusing to execute incomplete tool arguments.",
                                         force=True,
                                     )
-                                    # Don't append the broken response to messages;
-                                    # just re-run the same API call from the current
-                                    # message state, giving the model another chance.
-                                    continue
-                                self._vprint(
-                                    f"{self.log_prefix}⚠️  Truncated tool call response detected again — refusing to execute incomplete tool arguments.",
-                                    force=True,
-                                )
+                                    self._cleanup_task_resources(effective_task_id)
+                                    self._persist_session(messages, conversation_history)
+                                    return {
+                                        "final_response": None,
+                                        "messages": messages,
+                                        "api_calls": api_call_count,
+                                        "completed": False,
+                                        "partial": True,
+                                        "error": "Response truncated due to output length limit",
+                                    }
+    
+                            # If we have prior messages, roll back to last complete state
+                            if len(messages) > 1:
+                                self._vprint(f"{self.log_prefix}   ⏪ Rolling back to last complete assistant turn")
+                                rolled_back_messages = self._get_messages_up_to_last_assistant(messages)
+    
                                 self._cleanup_task_resources(effective_task_id)
+                                self._persist_session(messages, conversation_history)
+    
+                                return {
+                                    "final_response": None,
+                                    "messages": rolled_back_messages,
+                                    "api_calls": api_call_count,
+                                    "completed": False,
+                                    "partial": True,
+                                    "error": "Response truncated due to output length limit"
+                                }
+                            else:
+                                # First message was truncated - mark as failed
+                                self._vprint(f"{self.log_prefix}❌ First response truncated - cannot recover", force=True)
                                 self._persist_session(messages, conversation_history)
                                 return {
                                     "final_response": None,
                                     "messages": messages,
                                     "api_calls": api_call_count,
                                     "completed": False,
-                                    "partial": True,
-                                    "error": "Response truncated due to output length limit",
+                                    "failed": True,
+                                    "error": "First response truncated due to output length limit"
                                 }
-
-                        # If we have prior messages, roll back to last complete state
-                        if len(messages) > 1:
-                            self._vprint(f"{self.log_prefix}   ⏪ Rolling back to last complete assistant turn")
-                            rolled_back_messages = self._get_messages_up_to_last_assistant(messages)
-
-                            self._cleanup_task_resources(effective_task_id)
-                            self._persist_session(messages, conversation_history)
-
-                            return {
-                                "final_response": None,
-                                "messages": rolled_back_messages,
-                                "api_calls": api_call_count,
-                                "completed": False,
-                                "partial": True,
-                                "error": "Response truncated due to output length limit"
+                        
+                        # Track actual token usage from response for context management
+                        if hasattr(response, 'usage') and response.usage:
+                            canonical_usage = normalize_usage(
+                                response.usage,
+                                provider=self.provider,
+                                api_mode=self.api_mode,
+                            )
+                            prompt_tokens = canonical_usage.prompt_tokens
+                            completion_tokens = canonical_usage.output_tokens
+                            total_tokens = canonical_usage.total_tokens
+                            usage_dict = {
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "total_tokens": total_tokens,
                             }
-                        else:
-                            # First message was truncated - mark as failed
-                            self._vprint(f"{self.log_prefix}❌ First response truncated - cannot recover", force=True)
+                            self.context_compressor.update_from_response(usage_dict)
+    
+                            # Cache discovered context length after successful call.
+                            # Only persist limits confirmed by the provider (parsed
+                            # from the error message), not guessed probe tiers.
+                            if getattr(self.context_compressor, "_context_probed", False):
+                                ctx = self.context_compressor.context_length
+                                if getattr(self.context_compressor, "_context_probe_persistable", False):
+                                    save_context_length(self.model, self.base_url, ctx)
+                                    self._safe_print(f"{self.log_prefix}💾 Cached context length: {ctx:,} tokens for {self.model}")
+                                self.context_compressor._context_probed = False
+                                self.context_compressor._context_probe_persistable = False
+    
+                            self.session_prompt_tokens += prompt_tokens
+                            self.session_completion_tokens += completion_tokens
+                            self.session_total_tokens += total_tokens
+                            self.session_api_calls += 1
+                            self.session_input_tokens += canonical_usage.input_tokens
+                            self.session_output_tokens += canonical_usage.output_tokens
+                            self.session_cache_read_tokens += canonical_usage.cache_read_tokens
+                            self.session_cache_write_tokens += canonical_usage.cache_write_tokens
+                            self.session_reasoning_tokens += canonical_usage.reasoning_tokens
+    
+                            # Log API call details for debugging/observability
+                            _cache_pct = ""
+                            if canonical_usage.cache_read_tokens and prompt_tokens:
+                                _cache_pct = f" cache={canonical_usage.cache_read_tokens}/{prompt_tokens} ({100*canonical_usage.cache_read_tokens/prompt_tokens:.0f}%)"
+                            logger.info(
+                                "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s",
+                                self.session_api_calls, self.model, self.provider or "unknown",
+                                prompt_tokens, completion_tokens, total_tokens,
+                                api_duration, _cache_pct,
+                            )
+    
+                            cost_result = estimate_usage_cost(
+                                self.model,
+                                canonical_usage,
+                                provider=self.provider,
+                                base_url=self.base_url,
+                                api_key=getattr(self, "api_key", ""),
+                            )
+                            if cost_result.amount_usd is not None:
+                                self.session_estimated_cost_usd += float(cost_result.amount_usd)
+                            self.session_cost_status = cost_result.status
+                            self.session_cost_source = cost_result.source
+    
+                            # Persist token counts to session DB for /insights.
+                            # Do this for every platform with a session_id so non-CLI
+                            # sessions (gateway, cron, delegated runs) cannot lose
+                            # token/accounting data if a higher-level persistence path
+                            # is skipped or fails. Gateway/session-store writes use
+                            # absolute totals, so they safely overwrite these per-call
+                            # deltas instead of double-counting them.
+                            if self._session_db and self.session_id:
+                                try:
+                                    # Ensure the session row exists before attempting UPDATE.
+                                    # Under concurrent load (cron/kanban), the initial
+                                    # _ensure_db_session() may have failed due to SQLite
+                                    # locking.  Retry here so per-call token deltas are
+                                    # not silently lost (UPDATE on a non-existent row
+                                    # affects 0 rows without error).
+                                    if not self._session_db_created:
+                                        self._ensure_db_session()
+                                    self._session_db.update_token_counts(
+                                        self.session_id,
+                                        input_tokens=canonical_usage.input_tokens,
+                                        output_tokens=canonical_usage.output_tokens,
+                                        cache_read_tokens=canonical_usage.cache_read_tokens,
+                                        cache_write_tokens=canonical_usage.cache_write_tokens,
+                                        reasoning_tokens=canonical_usage.reasoning_tokens,
+                                        estimated_cost_usd=float(cost_result.amount_usd)
+                                        if cost_result.amount_usd is not None else None,
+                                        cost_status=cost_result.status,
+                                        cost_source=cost_result.source,
+                                        billing_provider=self.provider,
+                                        billing_base_url=self.base_url,
+                                        billing_mode="subscription_included"
+                                        if cost_result.status == "included" else None,
+                                        model=self.model,
+                                        api_call_count=1,
+                                    )
+                                except Exception as e:
+                                    # Log token persistence failures so they're
+                                    # visible in agent.log — silent loss here is
+                                    # the root cause of undercounted analytics.
+                                    logger.debug(
+                                        "Token persistence failed (session=%s, tokens=%d): %s",
+                                        self.session_id, total_tokens, e,
+                                    )
+                            
+                            if self.verbose_logging:
+                                logging.debug(f"Token usage: prompt={usage_dict['prompt_tokens']:,}, completion={usage_dict['completion_tokens']:,}, total={usage_dict['total_tokens']:,}")
+                            
+                            # Surface cache hit stats for any provider that reports
+                            # them — not just those where we inject cache_control
+                            # markers.  OpenAI/Kimi/DeepSeek/Qwen all do automatic
+                            # server-side prefix caching and return
+                            # ``prompt_tokens_details.cached_tokens``; users
+                            # previously could not see their cache % because this
+                            # line was gated on ``_use_prompt_caching``, which is
+                            # only True for Anthropic-style marker injection.
+                            # ``canonical_usage`` is already normalised from all
+                            # three API shapes (Anthropic / Codex / OpenAI-chat)
+                            # so we can rely on its values directly.
+                            cached = canonical_usage.cache_read_tokens
+                            written = canonical_usage.cache_write_tokens
+                            prompt = usage_dict["prompt_tokens"]
+                            if (cached or written) and not self.quiet_mode:
+                                hit_pct = (cached / prompt * 100) if prompt > 0 else 0
+                                self._vprint(
+                                    f"{self.log_prefix}   💾 Cache: "
+                                    f"{cached:,}/{prompt:,} tokens "
+                                    f"({hit_pct:.0f}% hit, {written:,} written)"
+                                )
+                        
+                        has_retried_429 = False  # Reset on success
+                        # Clear Nous rate limit state on successful request —
+                        # proves the limit has reset and other sessions can
+                        # resume hitting Nous.
+                        if self.provider == "nous":
+                            try:
+                                from agent.nous_rate_guard import clear_nous_rate_limit
+                                clear_nous_rate_limit()
+                            except Exception:
+                                pass
+                        self._touch_activity(f"API call #{api_call_count} completed")
+                        break  # Success, exit retry loop
+    
+                    except InterruptedError:
+                        if thinking_spinner:
+                            thinking_spinner.stop("")
+                            thinking_spinner = None
+                        if self.thinking_callback:
+                            self.thinking_callback("")
+                        api_elapsed = time.time() - api_start_time
+                        self._vprint(f"{self.log_prefix}⚡ Interrupted during API call.", force=True)
+                        self._persist_session(messages, conversation_history)
+                        interrupted = True
+                        final_response = f"Operation interrupted: waiting for model response ({api_elapsed:.1f}s elapsed)."
+                        break
+    
+                    except Exception as api_error:
+                        # Stop spinner before printing error messages
+                        if thinking_spinner:
+                            thinking_spinner.stop("(╥_╥) error, retrying...")
+                            thinking_spinner = None
+                        if self.thinking_callback:
+                            self.thinking_callback("")
+    
+                        # -----------------------------------------------------------
+                        # UnicodeEncodeError recovery.  Two common causes:
+                        #   1. Lone surrogates (U+D800..U+DFFF) from clipboard paste
+                        #      (Google Docs, rich-text editors) — sanitize and retry.
+                        #   2. ASCII codec on systems with LANG=C or non-UTF-8 locale
+                        #      (e.g. Chromebooks) — any non-ASCII character fails.
+                        #      Detect via the error message mentioning 'ascii' codec.
+                        # We sanitize messages in-place and may retry twice:
+                        # first to strip surrogates, then once more for pure
+                        # ASCII-only locale sanitization if needed.
+                        # -----------------------------------------------------------
+                        if isinstance(api_error, UnicodeEncodeError) and getattr(self, '_unicode_sanitization_passes', 0) < 2:
+                            _err_str = str(api_error).lower()
+                            _is_ascii_codec = "'ascii'" in _err_str or "ascii" in _err_str
+                            # Detect surrogate errors — utf-8 codec refusing to
+                            # encode U+D800..U+DFFF.  The error text is:
+                            #   "'utf-8' codec can't encode characters in position
+                            #    N-M: surrogates not allowed"
+                            _is_surrogate_error = (
+                                "surrogate" in _err_str
+                                or ("'utf-8'" in _err_str and not _is_ascii_codec)
+                            )
+                            # Sanitize surrogates from both the canonical `messages`
+                            # list AND `api_messages` (the API-copy, which may carry
+                            # `reasoning_content`/`reasoning_details` transformed
+                            # from `reasoning` — fields the canonical list doesn't
+                            # have directly).  Also clean `api_kwargs` if built and
+                            # `prefill_messages` if present.  Mirrors the ASCII
+                            # codec recovery below.
+                            _surrogates_found = _sanitize_messages_surrogates(messages)
+                            if isinstance(api_messages, list):
+                                if _sanitize_messages_surrogates(api_messages):
+                                    _surrogates_found = True
+                            if isinstance(api_kwargs, dict):
+                                if _sanitize_structure_surrogates(api_kwargs):
+                                    _surrogates_found = True
+                            if isinstance(getattr(self, "prefill_messages", None), list):
+                                if _sanitize_messages_surrogates(self.prefill_messages):
+                                    _surrogates_found = True
+                            # Gate the retry on the error type, not on whether we
+                            # found anything — _force_ascii_payload / the extended
+                            # surrogate walker above cover all known paths, but a
+                            # new transformed field could still slip through.  If
+                            # the error was a surrogate encode failure, always let
+                            # the retry run; the proactive sanitizer at line ~8781
+                            # runs again on the next iteration.  Bounded by
+                            # _unicode_sanitization_passes < 2 (outer guard).
+                            if _surrogates_found or _is_surrogate_error:
+                                self._unicode_sanitization_passes += 1
+                                if _surrogates_found:
+                                    self._vprint(
+                                        f"{self.log_prefix}⚠️  Stripped invalid surrogate characters from messages. Retrying...",
+                                        force=True,
+                                    )
+                                else:
+                                    self._vprint(
+                                        f"{self.log_prefix}⚠️  Surrogate encoding error — retrying after full-payload sanitization...",
+                                        force=True,
+                                    )
+                                continue
+                            if _is_ascii_codec:
+                                self._force_ascii_payload = True
+                                # ASCII codec: the system encoding can't handle
+                                # non-ASCII characters at all. Sanitize all
+                                # non-ASCII content from messages/tool schemas and retry.
+                                # Sanitize both the canonical `messages` list and
+                                # `api_messages` (the API-copy built before the retry
+                                # loop, which may contain extra fields like
+                                # reasoning_content that are not in `messages`).
+                                _messages_sanitized = _sanitize_messages_non_ascii(messages)
+                                if isinstance(api_messages, list):
+                                    _sanitize_messages_non_ascii(api_messages)
+                                # Also sanitize the last api_kwargs if already built,
+                                # so a leftover non-ASCII value in a transformed field
+                                # (e.g. extra_body, reasoning_content) doesn't survive
+                                # into the next attempt via _build_api_kwargs cache paths.
+                                if isinstance(api_kwargs, dict):
+                                    _sanitize_structure_non_ascii(api_kwargs)
+                                _prefill_sanitized = False
+                                if isinstance(getattr(self, "prefill_messages", None), list):
+                                    _prefill_sanitized = _sanitize_messages_non_ascii(self.prefill_messages)
+    
+                                _tools_sanitized = False
+                                if isinstance(getattr(self, "tools", None), list):
+                                    _tools_sanitized = _sanitize_tools_non_ascii(self.tools)
+    
+                                _system_sanitized = False
+                                if isinstance(active_system_prompt, str):
+                                    _sanitized_system = _strip_non_ascii(active_system_prompt)
+                                    if _sanitized_system != active_system_prompt:
+                                        active_system_prompt = _sanitized_system
+                                        self._cached_system_prompt = _sanitized_system
+                                        _system_sanitized = True
+                                if isinstance(getattr(self, "ephemeral_system_prompt", None), str):
+                                    _sanitized_ephemeral = _strip_non_ascii(self.ephemeral_system_prompt)
+                                    if _sanitized_ephemeral != self.ephemeral_system_prompt:
+                                        self.ephemeral_system_prompt = _sanitized_ephemeral
+                                        _system_sanitized = True
+    
+                                _headers_sanitized = False
+                                _default_headers = (
+                                    self._client_kwargs.get("default_headers")
+                                    if isinstance(getattr(self, "_client_kwargs", None), dict)
+                                    else None
+                                )
+                                if isinstance(_default_headers, dict):
+                                    _headers_sanitized = _sanitize_structure_non_ascii(_default_headers)
+    
+                                # Sanitize the API key — non-ASCII characters in
+                                # credentials (e.g. ʋ instead of v from a bad
+                                # copy-paste) cause httpx to fail when encoding
+                                # the Authorization header as ASCII.  This is the
+                                # most common cause of persistent UnicodeEncodeError
+                                # that survives message/tool sanitization (#6843).
+                                _credential_sanitized = False
+                                _raw_key = getattr(self, "api_key", None) or ""
+                                if _raw_key:
+                                    _clean_key = _strip_non_ascii(_raw_key)
+                                    if _clean_key != _raw_key:
+                                        self.api_key = _clean_key
+                                        if isinstance(getattr(self, "_client_kwargs", None), dict):
+                                            self._client_kwargs["api_key"] = _clean_key
+                                        # Also update the live client — it holds its
+                                        # own copy of api_key which auth_headers reads
+                                        # dynamically on every request.
+                                        if getattr(self, "client", None) is not None and hasattr(self.client, "api_key"):
+                                            self.client.api_key = _clean_key
+                                        _credential_sanitized = True
+                                        self._vprint(
+                                            f"{self.log_prefix}⚠️  API key contained non-ASCII characters "
+                                            f"(bad copy-paste?) — stripped them. If auth fails, "
+                                            f"re-copy the key from your provider's dashboard.",
+                                            force=True,
+                                        )
+    
+                                # Always retry on ASCII codec detection —
+                                # _force_ascii_payload guarantees the full
+                                # api_kwargs payload is sanitized on the
+                                # next iteration (line ~8475).  Even when
+                                # per-component checks above find nothing
+                                # (e.g. non-ASCII only in api_messages'
+                                # reasoning_content), the flag catches it.
+                                # Bounded by _unicode_sanitization_passes < 2.
+                                self._unicode_sanitization_passes += 1
+                                _any_sanitized = (
+                                    _messages_sanitized
+                                    or _prefill_sanitized
+                                    or _tools_sanitized
+                                    or _system_sanitized
+                                    or _headers_sanitized
+                                    or _credential_sanitized
+                                )
+                                if _any_sanitized:
+                                    self._vprint(
+                                        f"{self.log_prefix}⚠️  System encoding is ASCII — stripped non-ASCII characters from request payload. Retrying...",
+                                        force=True,
+                                    )
+                                else:
+                                    self._vprint(
+                                        f"{self.log_prefix}⚠️  System encoding is ASCII — enabling full-payload sanitization for retry...",
+                                        force=True,
+                                    )
+                                continue
+    
+                        # ── Image-rejection recovery ──────────────────────────────
+                        # Some providers (mlx-lm, text-only endpoints, text-only
+                        # fallbacks on multimodal models) reject any message that
+                        # contains image_url content with a 4xx error like
+                        # "Only 'text' content type is supported."  On first hit,
+                        # strip all images from the message list, mark the session
+                        # as vision-unsupported, and retry with text only.
+                        #
+                        # Detection is best-effort English phrase matching — a
+                        # locale-translated or heavily-reworded upstream error
+                        # will bypass this guard and fall through to the normal
+                        # error handler.  Expand the phrase list when new
+                        # provider wordings are observed in the wild.
+                        _err_body = ""
+                        try:
+                            _err_body = str(getattr(api_error, "body", None) or
+                                            getattr(api_error, "message", None) or
+                                            str(api_error))
+                        except Exception:
+                            pass
+                        _err_status = getattr(api_error, "status_code", None)
+                        _IMAGE_REJECTION_PHRASES = (
+                            "only 'text' content type is supported",
+                            "only text content type is supported",
+                            "image_url is not supported",
+                            "image content is not supported",
+                            "multimodal is not supported",
+                            "multimodal content is not supported",
+                            "multimodal input is not supported",
+                            "vision is not supported",
+                            "vision input is not supported",
+                            "does not support images",
+                            "does not support image input",
+                            "does not support multimodal",
+                            "does not support vision",
+                            "model does not support image",
+                            # ChatGPT-account Codex backend
+                            # (https://chatgpt.com/backend-api/codex) rejects
+                            # data:image/...base64 URLs in input_image fields
+                            # with HTTP 400 "Invalid 'input[N].content[K].image_url'.
+                            # Expected a valid URL, but got a value with an
+                            # invalid format." The OpenAI Responses API on the
+                            # public endpoint accepts data URLs, but the
+                            # ChatGPT-account variant does not. Without this
+                            # phrase the agent cascaded into compression /
+                            # context-too-large recovery instead of just
+                            # stripping the images. Match is narrow on
+                            # purpose — keyed on the field-path apostrophe so
+                            # we don't false-trip on other URL validation
+                            # errors. (issue #23570)
+                            "image_url'. expected",
+                        )
+                        _err_lower = _err_body.lower()
+                        _looks_like_image_rejection = any(
+                            p in _err_lower for p in _IMAGE_REJECTION_PHRASES
+                        )
+                        # 4xx-only gate: never interpret 5xx/timeout as "server
+                        # said no to images" — those are transient and must
+                        # route to the normal retry path.
+                        _status_ok = _err_status is None or (400 <= int(_err_status) < 500)
+                        if (
+                            getattr(self, "_vision_supported", True)
+                            and _looks_like_image_rejection
+                            and _status_ok
+                        ):
+                            self._vision_supported = False
+                            _imgs_removed = _strip_images_from_messages(messages)
+                            if isinstance(api_messages, list):
+                                _strip_images_from_messages(api_messages)
+                            self._vprint(
+                                f"{self.log_prefix}⚠️  Server rejected image content — "
+                                f"switching to text-only mode for this session"
+                                + (". Stripped images from history and retrying." if _imgs_removed else "."),
+                                force=True,
+                            )
+                            continue
+    
+                        status_code = getattr(api_error, "status_code", None)
+                        error_context = self._extract_api_error_context(api_error)
+    
+                        # ── Classify the error for structured recovery decisions ──
+                        _compressor = getattr(self, "context_compressor", None)
+                        _ctx_len = getattr(_compressor, "context_length", 200000) if _compressor else 200000
+                        classified = classify_api_error(
+                            api_error,
+                            provider=getattr(self, "provider", "") or "",
+                            model=getattr(self, "model", "") or "",
+                            approx_tokens=approx_tokens,
+                            context_length=_ctx_len,
+                            num_messages=len(api_messages) if api_messages else 0,
+                        )
+                        logger.debug(
+                            "Error classified: reason=%s status=%s retryable=%s compress=%s rotate=%s fallback=%s",
+                            classified.reason.value, classified.status_code,
+                            classified.retryable, classified.should_compress,
+                            classified.should_rotate_credential, classified.should_fallback,
+                        )
+    
+                        recovered_with_pool, has_retried_429 = self._recover_with_credential_pool(
+                            status_code=status_code,
+                            has_retried_429=has_retried_429,
+                            classified_reason=classified.reason,
+                            error_context=error_context,
+                        )
+                        if recovered_with_pool:
+                            continue
+    
+                        # Image-too-large recovery: shrink oversized native image
+                        # parts in-place and retry once.  Triggered by Anthropic's
+                        # per-image 5 MB ceiling (400 with "image exceeds 5 MB
+                        # maximum") or any other provider that complains about
+                        # image size.  If shrink fails or a second attempt still
+                        # fails, fall through to normal error handling.
+                        if (
+                            classified.reason == FailoverReason.image_too_large
+                            and not image_shrink_retry_attempted
+                        ):
+                            image_shrink_retry_attempted = True
+                            if self._try_shrink_image_parts_in_messages(api_messages):
+                                self._vprint(
+                                    f"{self.log_prefix}📐 Image(s) exceeded provider size limit — "
+                                    f"shrank and retrying...",
+                                    force=True,
+                                )
+                                continue
+                            else:
+                                logger.info(
+                                    "image-shrink recovery: no data-URL image parts found "
+                                    "or shrink didn't reduce size; surfacing original error."
+                                )
+    
+                        # Anthropic OAuth subscription rejected the 1M-context beta
+                        # header ("long context beta is not yet available for this
+                        # subscription"). Disable the beta for the rest of this
+                        # session, rebuild the client, and retry once.  1M-capable
+                        # subscriptions never hit this branch — they accept the
+                        # beta and keep full 1M context.  See PR #17680 for the
+                        # original report (we chose reactive recovery over the
+                        # proposed unconditional omit so capable subscriptions
+                        # don't silently lose the capability).
+                        if (
+                            classified.reason == FailoverReason.oauth_long_context_beta_forbidden
+                            and self.api_mode == "anthropic_messages"
+                            and self._is_anthropic_oauth
+                            and not oauth_1m_beta_retry_attempted
+                        ):
+                            oauth_1m_beta_retry_attempted = True
+                            if not getattr(self, "_oauth_1m_beta_disabled", False):
+                                self._oauth_1m_beta_disabled = True
+                                try:
+                                    self._anthropic_client.close()
+                                except Exception:
+                                    pass
+                                self._rebuild_anthropic_client()
+                                self._vprint(
+                                    f"{self.log_prefix}🔕 OAuth subscription doesn't support "
+                                    f"the 1M-context beta — disabled for this session and retrying...",
+                                    force=True,
+                                )
+                                continue
+    
+                        if (
+                            self.api_mode == "codex_responses"
+                            and self.provider == "openai-codex"
+                            and status_code == 401
+                            and not codex_auth_retry_attempted
+                        ):
+                            codex_auth_retry_attempted = True
+                            if self._try_refresh_codex_client_credentials(force=True):
+                                self._vprint(f"{self.log_prefix}🔐 Codex auth refreshed after 401. Retrying request...")
+                                continue
+                        if (
+                            self.api_mode == "chat_completions"
+                            and self.provider == "nous"
+                            and status_code == 401
+                            and not nous_auth_retry_attempted
+                        ):
+                            nous_auth_retry_attempted = True
+                            if self._try_refresh_nous_client_credentials(force=True):
+                                print(f"{self.log_prefix}🔐 Nous agent key refreshed after 401. Retrying request...")
+                                continue
+                            # Credential refresh didn't help — show diagnostic info.
+                            # Most common causes: Portal OAuth expired/revoked,
+                            # account out of credits, or agent key blocked.
+                            from hermes_constants import display_hermes_home as _dhh_fn
+                            _dhh = _dhh_fn()
+                            _body_text = ""
+                            try:
+                                _body = getattr(api_error, "body", None) or getattr(api_error, "response", None)
+                                if _body is not None:
+                                    _body_text = str(_body)[:200]
+                            except Exception:
+                                pass
+                            print(f"{self.log_prefix}🔐 Nous 401 — Portal authentication failed.")
+                            if _body_text:
+                                print(f"{self.log_prefix}   Response: {_body_text}")
+                            print(f"{self.log_prefix}   Most likely: Portal OAuth expired, account out of credits, or agent key revoked.")
+                            print(f"{self.log_prefix}   Troubleshooting:")
+                            print(f"{self.log_prefix}     • Re-authenticate: hermes login --provider nous")
+                            print(f"{self.log_prefix}     • Check credits / billing: https://portal.nousresearch.com")
+                            print(f"{self.log_prefix}     • Verify stored credentials: {_dhh}/auth.json")
+                            print(f"{self.log_prefix}     • Switch providers temporarily: /model <model> --provider openrouter")
+                        if (
+                            self.provider == "copilot"
+                            and status_code == 401
+                            and not copilot_auth_retry_attempted
+                        ):
+                            copilot_auth_retry_attempted = True
+                            if self._try_refresh_copilot_client_credentials():
+                                self._vprint(f"{self.log_prefix}🔐 Copilot credentials refreshed after 401. Retrying request...")
+                                continue
+                        if (
+                            self.api_mode == "anthropic_messages"
+                            and status_code == 401
+                            and hasattr(self, '_anthropic_api_key')
+                            and not anthropic_auth_retry_attempted
+                        ):
+                            anthropic_auth_retry_attempted = True
+                            from agent.anthropic_adapter import _is_oauth_token
+                            if self._try_refresh_anthropic_client_credentials():
+                                print(f"{self.log_prefix}🔐 Anthropic credentials refreshed after 401. Retrying request...")
+                                continue
+                            # Credential refresh didn't help — show diagnostic info
+                            key = self._anthropic_api_key
+                            auth_method = "Bearer (OAuth/setup-token)" if _is_oauth_token(key) else "x-api-key (API key)"
+                            print(f"{self.log_prefix}🔐 Anthropic 401 — authentication failed.")
+                            print(f"{self.log_prefix}   Auth method: {auth_method}")
+                            print(f"{self.log_prefix}   Token prefix: {key[:12]}..." if key and len(key) > 12 else f"{self.log_prefix}   Token: (empty or short)")
+                            print(f"{self.log_prefix}   Troubleshooting:")
+                            from hermes_constants import display_hermes_home as _dhh_fn
+                            _dhh = _dhh_fn()
+                            print(f"{self.log_prefix}     • Check ANTHROPIC_TOKEN in {_dhh}/.env for Hermes-managed OAuth/setup tokens")
+                            print(f"{self.log_prefix}     • Check ANTHROPIC_API_KEY in {_dhh}/.env for API keys or legacy token values")
+                            print(f"{self.log_prefix}     • For API keys: verify at https://platform.claude.com/settings/keys")
+                            print(f"{self.log_prefix}     • For Claude Code: run 'claude /login' to refresh, then retry")
+                            print(f"{self.log_prefix}     • Legacy cleanup: hermes config set ANTHROPIC_TOKEN \"\"")
+                            print(f"{self.log_prefix}     • Clear stale keys: hermes config set ANTHROPIC_API_KEY \"\"")
+    
+                        # ── Thinking block signature recovery ─────────────────
+                        # Anthropic signs thinking blocks against the full turn
+                        # content.  Any upstream mutation (context compression,
+                        # session truncation, message merging) invalidates the
+                        # signature → HTTP 400.  Recovery: strip reasoning_details
+                        # from all messages so the next retry sends no thinking
+                        # blocks at all.  One-shot — don't retry infinitely.
+                        if (
+                            classified.reason == FailoverReason.thinking_signature
+                            and not thinking_sig_retry_attempted
+                        ):
+                            thinking_sig_retry_attempted = True
+                            for _m in messages:
+                                if isinstance(_m, dict):
+                                    _m.pop("reasoning_details", None)
+                            self._vprint(
+                                f"{self.log_prefix}⚠️  Thinking block signature invalid — "
+                                f"stripped all thinking blocks, retrying...",
+                                force=True,
+                            )
+                            logging.warning(
+                                "%sThinking block signature recovery: stripped "
+                                "reasoning_details from %d messages",
+                                self.log_prefix, len(messages),
+                            )
+                            continue
+    
+                        # ── llama.cpp grammar-parse recovery ──────────────────
+                        # llama.cpp's ``json-schema-to-grammar`` converter rejects
+                        # regex escape classes (``\d``, ``\w``, ``\s``) and most
+                        # ``format`` values in tool schemas.  MCP servers emit
+                        # these routinely for date/phone/email params.  Recovery:
+                        # strip ``pattern``/``format`` from ``self.tools`` and
+                        # retry once.  We keep the keywords by default so cloud
+                        # providers get the full prompting hints; this branch
+                        # fires only for users on llama.cpp's OAI server.
+                        if (
+                            classified.reason == FailoverReason.llama_cpp_grammar_pattern
+                            and not llama_cpp_grammar_retry_attempted
+                        ):
+                            llama_cpp_grammar_retry_attempted = True
+                            try:
+                                from tools.schema_sanitizer import strip_pattern_and_format
+                                _, _stripped = strip_pattern_and_format(self.tools)
+                            except Exception as _strip_exc:  # pragma: no cover — defensive
+                                logging.warning(
+                                    "%sllama.cpp grammar recovery: strip helper failed: %s",
+                                    self.log_prefix, _strip_exc,
+                                )
+                                _stripped = 0
+                            if _stripped:
+                                self._vprint(
+                                    f"{self.log_prefix}⚠️  llama.cpp rejected tool schema grammar — "
+                                    f"stripped {_stripped} pattern/format keyword(s), retrying...",
+                                    force=True,
+                                )
+                                logging.warning(
+                                    "%sllama.cpp grammar recovery: stripped %d "
+                                    "pattern/format keyword(s) from tool schemas",
+                                    self.log_prefix, _stripped,
+                                )
+                                continue
+                            # No keywords found to strip — fall through to normal
+                            # retry path rather than loop forever on the same error.
+                            logging.warning(
+                                "%sllama.cpp grammar error but no pattern/format "
+                                "keywords to strip — falling through to normal retry",
+                                self.log_prefix,
+                            )
+    
+                        retry_count += 1
+                        elapsed_time = time.time() - api_start_time
+                        self._touch_activity(
+                            f"API error recovery (attempt {retry_count}/{max_retries})"
+                        )
+                        
+                        error_type = type(api_error).__name__
+                        error_msg = str(api_error).lower()
+                        _error_summary = self._summarize_api_error(api_error)
+                        logger.warning(
+                            "API call failed (attempt %s/%s) error_type=%s %s summary=%s",
+                            retry_count,
+                            max_retries,
+                            error_type,
+                            self._client_log_context(),
+                            _error_summary,
+                        )
+    
+                        _provider = getattr(self, "provider", "unknown")
+                        _base = getattr(self, "base_url", "unknown")
+                        _model = getattr(self, "model", "unknown")
+                        _status_code_str = f" [HTTP {status_code}]" if status_code else ""
+                        self._vprint(f"{self.log_prefix}⚠️  API call failed (attempt {retry_count}/{max_retries}): {error_type}{_status_code_str}", force=True)
+                        self._vprint(f"{self.log_prefix}   🔌 Provider: {_provider}  Model: {_model}", force=True)
+                        self._vprint(f"{self.log_prefix}   🌐 Endpoint: {_base}", force=True)
+                        self._vprint(f"{self.log_prefix}   📝 Error: {_error_summary}", force=True)
+                        if status_code and status_code < 500:
+                            _err_body = getattr(api_error, "body", None)
+                            _err_body_str = str(_err_body)[:300] if _err_body else None
+                            if _err_body_str:
+                                self._vprint(f"{self.log_prefix}   📋 Details: {_err_body_str}", force=True)
+                        self._vprint(f"{self.log_prefix}   ⏱️  Elapsed: {elapsed_time:.2f}s  Context: {len(api_messages)} msgs, ~{approx_tokens:,} tokens")
+    
+                        # Actionable hint for OpenRouter "no tool endpoints" error.
+                        # This fires regardless of whether fallback succeeds — the
+                        # user needs to know WHY their model failed so they can fix
+                        # their provider routing, not just silently fall back.
+                        if (
+                            self._is_openrouter_url()
+                            and "support tool use" in error_msg
+                        ):
+                            self._vprint(
+                                f"{self.log_prefix}   💡 No OpenRouter providers for {_model} support tool calling with your current settings.",
+                                force=True,
+                            )
+                            if self.providers_allowed:
+                                self._vprint(
+                                    f"{self.log_prefix}      Your provider_routing.only restriction is filtering out tool-capable providers.",
+                                    force=True,
+                                )
+                                self._vprint(
+                                    f"{self.log_prefix}      Try removing the restriction or adding providers that support tools for this model.",
+                                    force=True,
+                                )
+                            self._vprint(
+                                f"{self.log_prefix}      Check which providers support tools: https://openrouter.ai/models/{_model}",
+                                force=True,
+                            )
+    
+                        # Check for interrupt before deciding to retry
+                        if self._interrupt_requested:
+                            self._vprint(f"{self.log_prefix}⚡ Interrupt detected during error handling, aborting retries.", force=True)
                             self._persist_session(messages, conversation_history)
+                            self.clear_interrupt()
                             return {
-                                "final_response": None,
+                                "final_response": f"Operation interrupted: handling API error ({error_type}: {self._clean_error_message(str(api_error))}).",
                                 "messages": messages,
                                 "api_calls": api_call_count,
                                 "completed": False,
-                                "failed": True,
-                                "error": "First response truncated due to output length limit"
+                                "interrupted": True,
                             }
-                    
-                    # Track actual token usage from response for context management
-                    if hasattr(response, 'usage') and response.usage:
-                        canonical_usage = normalize_usage(
-                            response.usage,
-                            provider=self.provider,
-                            api_mode=self.api_mode,
-                        )
-                        prompt_tokens = canonical_usage.prompt_tokens
-                        completion_tokens = canonical_usage.output_tokens
-                        total_tokens = canonical_usage.total_tokens
-                        usage_dict = {
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_tokens": total_tokens,
-                        }
-                        self.context_compressor.update_from_response(usage_dict)
-
-                        # Cache discovered context length after successful call.
-                        # Only persist limits confirmed by the provider (parsed
-                        # from the error message), not guessed probe tiers.
-                        if getattr(self.context_compressor, "_context_probed", False):
-                            ctx = self.context_compressor.context_length
-                            if getattr(self.context_compressor, "_context_probe_persistable", False):
-                                save_context_length(self.model, self.base_url, ctx)
-                                self._safe_print(f"{self.log_prefix}💾 Cached context length: {ctx:,} tokens for {self.model}")
-                            self.context_compressor._context_probed = False
-                            self.context_compressor._context_probe_persistable = False
-
-                        self.session_prompt_tokens += prompt_tokens
-                        self.session_completion_tokens += completion_tokens
-                        self.session_total_tokens += total_tokens
-                        self.session_api_calls += 1
-                        self.session_input_tokens += canonical_usage.input_tokens
-                        self.session_output_tokens += canonical_usage.output_tokens
-                        self.session_cache_read_tokens += canonical_usage.cache_read_tokens
-                        self.session_cache_write_tokens += canonical_usage.cache_write_tokens
-                        self.session_reasoning_tokens += canonical_usage.reasoning_tokens
-
-                        # Log API call details for debugging/observability
-                        _cache_pct = ""
-                        if canonical_usage.cache_read_tokens and prompt_tokens:
-                            _cache_pct = f" cache={canonical_usage.cache_read_tokens}/{prompt_tokens} ({100*canonical_usage.cache_read_tokens/prompt_tokens:.0f}%)"
-                        logger.info(
-                            "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s",
-                            self.session_api_calls, self.model, self.provider or "unknown",
-                            prompt_tokens, completion_tokens, total_tokens,
-                            api_duration, _cache_pct,
-                        )
-
-                        cost_result = estimate_usage_cost(
-                            self.model,
-                            canonical_usage,
-                            provider=self.provider,
-                            base_url=self.base_url,
-                            api_key=getattr(self, "api_key", ""),
-                        )
-                        if cost_result.amount_usd is not None:
-                            self.session_estimated_cost_usd += float(cost_result.amount_usd)
-                        self.session_cost_status = cost_result.status
-                        self.session_cost_source = cost_result.source
-
-                        # Persist token counts to session DB for /insights.
-                        # Do this for every platform with a session_id so non-CLI
-                        # sessions (gateway, cron, delegated runs) cannot lose
-                        # token/accounting data if a higher-level persistence path
-                        # is skipped or fails. Gateway/session-store writes use
-                        # absolute totals, so they safely overwrite these per-call
-                        # deltas instead of double-counting them.
-                        if self._session_db and self.session_id:
-                            try:
-                                # Ensure the session row exists before attempting UPDATE.
-                                # Under concurrent load (cron/kanban), the initial
-                                # _ensure_db_session() may have failed due to SQLite
-                                # locking.  Retry here so per-call token deltas are
-                                # not silently lost (UPDATE on a non-existent row
-                                # affects 0 rows without error).
-                                if not self._session_db_created:
-                                    self._ensure_db_session()
-                                self._session_db.update_token_counts(
-                                    self.session_id,
-                                    input_tokens=canonical_usage.input_tokens,
-                                    output_tokens=canonical_usage.output_tokens,
-                                    cache_read_tokens=canonical_usage.cache_read_tokens,
-                                    cache_write_tokens=canonical_usage.cache_write_tokens,
-                                    reasoning_tokens=canonical_usage.reasoning_tokens,
-                                    estimated_cost_usd=float(cost_result.amount_usd)
-                                    if cost_result.amount_usd is not None else None,
-                                    cost_status=cost_result.status,
-                                    cost_source=cost_result.source,
-                                    billing_provider=self.provider,
-                                    billing_base_url=self.base_url,
-                                    billing_mode="subscription_included"
-                                    if cost_result.status == "included" else None,
+                        
+                        # Check for 413 payload-too-large BEFORE generic 4xx handler.
+                        # A 413 is a payload-size error — the correct response is to
+                        # compress history and retry, not abort immediately.
+                        status_code = getattr(api_error, "status_code", None)
+    
+                        # ── Anthropic Sonnet long-context tier gate ───────────
+                        # Anthropic returns HTTP 429 "Extra usage is required for
+                        # long context requests" when a Claude Max (or similar)
+                        # subscription doesn't include the 1M-context tier.  This
+                        # is NOT a transient rate limit — retrying or switching
+                        # credentials won't help.  Reduce context to 200k (the
+                        # standard tier) and compress.
+                        if classified.reason == FailoverReason.long_context_tier:
+                            _reduced_ctx = 200000
+                            compressor = self.context_compressor
+                            old_ctx = compressor.context_length
+                            if old_ctx > _reduced_ctx:
+                                compressor.update_model(
                                     model=self.model,
-                                    api_call_count=1,
+                                    context_length=_reduced_ctx,
+                                    base_url=self.base_url,
+                                    api_key=getattr(self, "api_key", ""),
+                                    provider=self.provider,
                                 )
-                            except Exception as e:
-                                # Log token persistence failures so they're
-                                # visible in agent.log — silent loss here is
-                                # the root cause of undercounted analytics.
-                                logger.debug(
-                                    "Token persistence failed (session=%s, tokens=%d): %s",
-                                    self.session_id, total_tokens, e,
-                                )
-                        
-                        if self.verbose_logging:
-                            logging.debug(f"Token usage: prompt={usage_dict['prompt_tokens']:,}, completion={usage_dict['completion_tokens']:,}, total={usage_dict['total_tokens']:,}")
-                        
-                        # Surface cache hit stats for any provider that reports
-                        # them — not just those where we inject cache_control
-                        # markers.  OpenAI/Kimi/DeepSeek/Qwen all do automatic
-                        # server-side prefix caching and return
-                        # ``prompt_tokens_details.cached_tokens``; users
-                        # previously could not see their cache % because this
-                        # line was gated on ``_use_prompt_caching``, which is
-                        # only True for Anthropic-style marker injection.
-                        # ``canonical_usage`` is already normalised from all
-                        # three API shapes (Anthropic / Codex / OpenAI-chat)
-                        # so we can rely on its values directly.
-                        cached = canonical_usage.cache_read_tokens
-                        written = canonical_usage.cache_write_tokens
-                        prompt = usage_dict["prompt_tokens"]
-                        if (cached or written) and not self.quiet_mode:
-                            hit_pct = (cached / prompt * 100) if prompt > 0 else 0
-                            self._vprint(
-                                f"{self.log_prefix}   💾 Cache: "
-                                f"{cached:,}/{prompt:,} tokens "
-                                f"({hit_pct:.0f}% hit, {written:,} written)"
-                            )
-                    
-                    has_retried_429 = False  # Reset on success
-                    # Clear Nous rate limit state on successful request —
-                    # proves the limit has reset and other sessions can
-                    # resume hitting Nous.
-                    if self.provider == "nous":
-                        try:
-                            from agent.nous_rate_guard import clear_nous_rate_limit
-                            clear_nous_rate_limit()
-                        except Exception:
-                            pass
-                    self._touch_activity(f"API call #{api_call_count} completed")
-                    break  # Success, exit retry loop
-
-                except InterruptedError:
-                    if thinking_spinner:
-                        thinking_spinner.stop("")
-                        thinking_spinner = None
-                    if self.thinking_callback:
-                        self.thinking_callback("")
-                    api_elapsed = time.time() - api_start_time
-                    self._vprint(f"{self.log_prefix}⚡ Interrupted during API call.", force=True)
-                    self._persist_session(messages, conversation_history)
-                    interrupted = True
-                    final_response = f"Operation interrupted: waiting for model response ({api_elapsed:.1f}s elapsed)."
-                    break
-
-                except Exception as api_error:
-                    # Stop spinner before printing error messages
-                    if thinking_spinner:
-                        thinking_spinner.stop("(╥_╥) error, retrying...")
-                        thinking_spinner = None
-                    if self.thinking_callback:
-                        self.thinking_callback("")
-
-                    # -----------------------------------------------------------
-                    # UnicodeEncodeError recovery.  Two common causes:
-                    #   1. Lone surrogates (U+D800..U+DFFF) from clipboard paste
-                    #      (Google Docs, rich-text editors) — sanitize and retry.
-                    #   2. ASCII codec on systems with LANG=C or non-UTF-8 locale
-                    #      (e.g. Chromebooks) — any non-ASCII character fails.
-                    #      Detect via the error message mentioning 'ascii' codec.
-                    # We sanitize messages in-place and may retry twice:
-                    # first to strip surrogates, then once more for pure
-                    # ASCII-only locale sanitization if needed.
-                    # -----------------------------------------------------------
-                    if isinstance(api_error, UnicodeEncodeError) and getattr(self, '_unicode_sanitization_passes', 0) < 2:
-                        _err_str = str(api_error).lower()
-                        _is_ascii_codec = "'ascii'" in _err_str or "ascii" in _err_str
-                        # Detect surrogate errors — utf-8 codec refusing to
-                        # encode U+D800..U+DFFF.  The error text is:
-                        #   "'utf-8' codec can't encode characters in position
-                        #    N-M: surrogates not allowed"
-                        _is_surrogate_error = (
-                            "surrogate" in _err_str
-                            or ("'utf-8'" in _err_str and not _is_ascii_codec)
-                        )
-                        # Sanitize surrogates from both the canonical `messages`
-                        # list AND `api_messages` (the API-copy, which may carry
-                        # `reasoning_content`/`reasoning_details` transformed
-                        # from `reasoning` — fields the canonical list doesn't
-                        # have directly).  Also clean `api_kwargs` if built and
-                        # `prefill_messages` if present.  Mirrors the ASCII
-                        # codec recovery below.
-                        _surrogates_found = _sanitize_messages_surrogates(messages)
-                        if isinstance(api_messages, list):
-                            if _sanitize_messages_surrogates(api_messages):
-                                _surrogates_found = True
-                        if isinstance(api_kwargs, dict):
-                            if _sanitize_structure_surrogates(api_kwargs):
-                                _surrogates_found = True
-                        if isinstance(getattr(self, "prefill_messages", None), list):
-                            if _sanitize_messages_surrogates(self.prefill_messages):
-                                _surrogates_found = True
-                        # Gate the retry on the error type, not on whether we
-                        # found anything — _force_ascii_payload / the extended
-                        # surrogate walker above cover all known paths, but a
-                        # new transformed field could still slip through.  If
-                        # the error was a surrogate encode failure, always let
-                        # the retry run; the proactive sanitizer at line ~8781
-                        # runs again on the next iteration.  Bounded by
-                        # _unicode_sanitization_passes < 2 (outer guard).
-                        if _surrogates_found or _is_surrogate_error:
-                            self._unicode_sanitization_passes += 1
-                            if _surrogates_found:
+                                # Context probing flags — only set on built-in
+                                # compressor (plugin engines manage their own).
+                                if hasattr(compressor, "_context_probed"):
+                                    compressor._context_probed = True
+                                    # Don't persist — this is a subscription-tier
+                                    # limitation, not a model capability.  If the
+                                    # user later enables extra usage the 1M limit
+                                    # should come back automatically.
+                                    compressor._context_probe_persistable = False
                                 self._vprint(
-                                    f"{self.log_prefix}⚠️  Stripped invalid surrogate characters from messages. Retrying...",
+                                    f"{self.log_prefix}⚠️  Anthropic long-context tier "
+                                    f"requires extra usage — reducing context: "
+                                    f"{old_ctx:,} → {_reduced_ctx:,} tokens",
                                     force=True,
                                 )
-                            else:
-                                self._vprint(
-                                    f"{self.log_prefix}⚠️  Surrogate encoding error — retrying after full-payload sanitization...",
-                                    force=True,
+    
+                            compression_attempts += 1
+                            if compression_attempts <= max_compression_attempts:
+                                original_len = len(messages)
+                                messages, active_system_prompt = self._compress_context(
+                                    messages, system_message,
+                                    approx_tokens=approx_tokens,
+                                    task_id=effective_task_id,
                                 )
-                            continue
-                        if _is_ascii_codec:
-                            self._force_ascii_payload = True
-                            # ASCII codec: the system encoding can't handle
-                            # non-ASCII characters at all. Sanitize all
-                            # non-ASCII content from messages/tool schemas and retry.
-                            # Sanitize both the canonical `messages` list and
-                            # `api_messages` (the API-copy built before the retry
-                            # loop, which may contain extra fields like
-                            # reasoning_content that are not in `messages`).
-                            _messages_sanitized = _sanitize_messages_non_ascii(messages)
-                            if isinstance(api_messages, list):
-                                _sanitize_messages_non_ascii(api_messages)
-                            # Also sanitize the last api_kwargs if already built,
-                            # so a leftover non-ASCII value in a transformed field
-                            # (e.g. extra_body, reasoning_content) doesn't survive
-                            # into the next attempt via _build_api_kwargs cache paths.
-                            if isinstance(api_kwargs, dict):
-                                _sanitize_structure_non_ascii(api_kwargs)
-                            _prefill_sanitized = False
-                            if isinstance(getattr(self, "prefill_messages", None), list):
-                                _prefill_sanitized = _sanitize_messages_non_ascii(self.prefill_messages)
-
-                            _tools_sanitized = False
-                            if isinstance(getattr(self, "tools", None), list):
-                                _tools_sanitized = _sanitize_tools_non_ascii(self.tools)
-
-                            _system_sanitized = False
-                            if isinstance(active_system_prompt, str):
-                                _sanitized_system = _strip_non_ascii(active_system_prompt)
-                                if _sanitized_system != active_system_prompt:
-                                    active_system_prompt = _sanitized_system
-                                    self._cached_system_prompt = _sanitized_system
-                                    _system_sanitized = True
-                            if isinstance(getattr(self, "ephemeral_system_prompt", None), str):
-                                _sanitized_ephemeral = _strip_non_ascii(self.ephemeral_system_prompt)
-                                if _sanitized_ephemeral != self.ephemeral_system_prompt:
-                                    self.ephemeral_system_prompt = _sanitized_ephemeral
-                                    _system_sanitized = True
-
-                            _headers_sanitized = False
-                            _default_headers = (
-                                self._client_kwargs.get("default_headers")
-                                if isinstance(getattr(self, "_client_kwargs", None), dict)
-                                else None
-                            )
-                            if isinstance(_default_headers, dict):
-                                _headers_sanitized = _sanitize_structure_non_ascii(_default_headers)
-
-                            # Sanitize the API key — non-ASCII characters in
-                            # credentials (e.g. ʋ instead of v from a bad
-                            # copy-paste) cause httpx to fail when encoding
-                            # the Authorization header as ASCII.  This is the
-                            # most common cause of persistent UnicodeEncodeError
-                            # that survives message/tool sanitization (#6843).
-                            _credential_sanitized = False
-                            _raw_key = getattr(self, "api_key", None) or ""
-                            if _raw_key:
-                                _clean_key = _strip_non_ascii(_raw_key)
-                                if _clean_key != _raw_key:
-                                    self.api_key = _clean_key
-                                    if isinstance(getattr(self, "_client_kwargs", None), dict):
-                                        self._client_kwargs["api_key"] = _clean_key
-                                    # Also update the live client — it holds its
-                                    # own copy of api_key which auth_headers reads
-                                    # dynamically on every request.
-                                    if getattr(self, "client", None) is not None and hasattr(self.client, "api_key"):
-                                        self.client.api_key = _clean_key
-                                    _credential_sanitized = True
-                                    self._vprint(
-                                        f"{self.log_prefix}⚠️  API key contained non-ASCII characters "
-                                        f"(bad copy-paste?) — stripped them. If auth fails, "
-                                        f"re-copy the key from your provider's dashboard.",
-                                        force=True,
+                                # Compression created a new session — clear history
+                                # so _flush_messages_to_session_db writes compressed
+                                # messages to the new session, not skipping them.
+                                conversation_history = None
+                                if len(messages) < original_len or old_ctx > _reduced_ctx:
+                                    self._emit_status(
+                                        f"🗜️ Context reduced to {_reduced_ctx:,} tokens "
+                                        f"(was {old_ctx:,}), retrying..."
                                     )
-
-                            # Always retry on ASCII codec detection —
-                            # _force_ascii_payload guarantees the full
-                            # api_kwargs payload is sanitized on the
-                            # next iteration (line ~8475).  Even when
-                            # per-component checks above find nothing
-                            # (e.g. non-ASCII only in api_messages'
-                            # reasoning_content), the flag catches it.
-                            # Bounded by _unicode_sanitization_passes < 2.
-                            self._unicode_sanitization_passes += 1
-                            _any_sanitized = (
-                                _messages_sanitized
-                                or _prefill_sanitized
-                                or _tools_sanitized
-                                or _system_sanitized
-                                or _headers_sanitized
-                                or _credential_sanitized
+                                    time.sleep(2)
+                                    restart_with_compressed_messages = True
+                                    break
+                            # Fall through to normal error handling if compression
+                            # is exhausted or didn't help.
+    
+                        # Eager fallback for rate-limit errors (429 or quota exhaustion).
+                        # When a fallback model is configured, switch immediately instead
+                        # of burning through retries with exponential backoff -- the
+                        # primary provider won't recover within the retry window.
+                        is_rate_limited = classified.reason in {
+                            FailoverReason.rate_limit,
+                            FailoverReason.billing,
+                        }
+                        if is_rate_limited and self._fallback_index < len(self._fallback_chain):
+                            # Don't eagerly fallback if credential pool rotation may
+                            # still recover.  See _pool_may_recover_from_rate_limit
+                            # for the single-credential-pool and CloudCode-quota
+                            # exceptions.  Fixes #11314 and #13636.
+                            pool_may_recover = _pool_may_recover_from_rate_limit(
+                                self._credential_pool,
+                                provider=self.provider,
+                                base_url=getattr(self, "base_url", None),
                             )
-                            if _any_sanitized:
-                                self._vprint(
-                                    f"{self.log_prefix}⚠️  System encoding is ASCII — stripped non-ASCII characters from request payload. Retrying...",
-                                    force=True,
-                                )
-                            else:
-                                self._vprint(
-                                    f"{self.log_prefix}⚠️  System encoding is ASCII — enabling full-payload sanitization for retry...",
-                                    force=True,
-                                )
-                            continue
-
-                    # ── Image-rejection recovery ──────────────────────────────
-                    # Some providers (mlx-lm, text-only endpoints, text-only
-                    # fallbacks on multimodal models) reject any message that
-                    # contains image_url content with a 4xx error like
-                    # "Only 'text' content type is supported."  On first hit,
-                    # strip all images from the message list, mark the session
-                    # as vision-unsupported, and retry with text only.
-                    #
-                    # Detection is best-effort English phrase matching — a
-                    # locale-translated or heavily-reworded upstream error
-                    # will bypass this guard and fall through to the normal
-                    # error handler.  Expand the phrase list when new
-                    # provider wordings are observed in the wild.
-                    _err_body = ""
-                    try:
-                        _err_body = str(getattr(api_error, "body", None) or
-                                        getattr(api_error, "message", None) or
-                                        str(api_error))
-                    except Exception:
-                        pass
-                    _err_status = getattr(api_error, "status_code", None)
-                    _IMAGE_REJECTION_PHRASES = (
-                        "only 'text' content type is supported",
-                        "only text content type is supported",
-                        "image_url is not supported",
-                        "image content is not supported",
-                        "multimodal is not supported",
-                        "multimodal content is not supported",
-                        "multimodal input is not supported",
-                        "vision is not supported",
-                        "vision input is not supported",
-                        "does not support images",
-                        "does not support image input",
-                        "does not support multimodal",
-                        "does not support vision",
-                        "model does not support image",
-                        # ChatGPT-account Codex backend
-                        # (https://chatgpt.com/backend-api/codex) rejects
-                        # data:image/...base64 URLs in input_image fields
-                        # with HTTP 400 "Invalid 'input[N].content[K].image_url'.
-                        # Expected a valid URL, but got a value with an
-                        # invalid format." The OpenAI Responses API on the
-                        # public endpoint accepts data URLs, but the
-                        # ChatGPT-account variant does not. Without this
-                        # phrase the agent cascaded into compression /
-                        # context-too-large recovery instead of just
-                        # stripping the images. Match is narrow on
-                        # purpose — keyed on the field-path apostrophe so
-                        # we don't false-trip on other URL validation
-                        # errors. (issue #23570)
-                        "image_url'. expected",
-                    )
-                    _err_lower = _err_body.lower()
-                    _looks_like_image_rejection = any(
-                        p in _err_lower for p in _IMAGE_REJECTION_PHRASES
-                    )
-                    # 4xx-only gate: never interpret 5xx/timeout as "server
-                    # said no to images" — those are transient and must
-                    # route to the normal retry path.
-                    _status_ok = _err_status is None or (400 <= int(_err_status) < 500)
-                    if (
-                        getattr(self, "_vision_supported", True)
-                        and _looks_like_image_rejection
-                        and _status_ok
-                    ):
-                        self._vision_supported = False
-                        _imgs_removed = _strip_images_from_messages(messages)
-                        if isinstance(api_messages, list):
-                            _strip_images_from_messages(api_messages)
-                        self._vprint(
-                            f"{self.log_prefix}⚠️  Server rejected image content — "
-                            f"switching to text-only mode for this session"
-                            + (". Stripped images from history and retrying." if _imgs_removed else "."),
-                            force=True,
-                        )
-                        continue
-
-                    status_code = getattr(api_error, "status_code", None)
-                    error_context = self._extract_api_error_context(api_error)
-
-                    # ── Classify the error for structured recovery decisions ──
-                    _compressor = getattr(self, "context_compressor", None)
-                    _ctx_len = getattr(_compressor, "context_length", 200000) if _compressor else 200000
-                    classified = classify_api_error(
-                        api_error,
-                        provider=getattr(self, "provider", "") or "",
-                        model=getattr(self, "model", "") or "",
-                        approx_tokens=approx_tokens,
-                        context_length=_ctx_len,
-                        num_messages=len(api_messages) if api_messages else 0,
-                    )
-                    logger.debug(
-                        "Error classified: reason=%s status=%s retryable=%s compress=%s rotate=%s fallback=%s",
-                        classified.reason.value, classified.status_code,
-                        classified.retryable, classified.should_compress,
-                        classified.should_rotate_credential, classified.should_fallback,
-                    )
-
-                    recovered_with_pool, has_retried_429 = self._recover_with_credential_pool(
-                        status_code=status_code,
-                        has_retried_429=has_retried_429,
-                        classified_reason=classified.reason,
-                        error_context=error_context,
-                    )
-                    if recovered_with_pool:
-                        continue
-
-                    # Image-too-large recovery: shrink oversized native image
-                    # parts in-place and retry once.  Triggered by Anthropic's
-                    # per-image 5 MB ceiling (400 with "image exceeds 5 MB
-                    # maximum") or any other provider that complains about
-                    # image size.  If shrink fails or a second attempt still
-                    # fails, fall through to normal error handling.
-                    if (
-                        classified.reason == FailoverReason.image_too_large
-                        and not image_shrink_retry_attempted
-                    ):
-                        image_shrink_retry_attempted = True
-                        if self._try_shrink_image_parts_in_messages(api_messages):
-                            self._vprint(
-                                f"{self.log_prefix}📐 Image(s) exceeded provider size limit — "
-                                f"shrank and retrying...",
-                                force=True,
-                            )
-                            continue
-                        else:
-                            logger.info(
-                                "image-shrink recovery: no data-URL image parts found "
-                                "or shrink didn't reduce size; surfacing original error."
-                            )
-
-                    # Anthropic OAuth subscription rejected the 1M-context beta
-                    # header ("long context beta is not yet available for this
-                    # subscription"). Disable the beta for the rest of this
-                    # session, rebuild the client, and retry once.  1M-capable
-                    # subscriptions never hit this branch — they accept the
-                    # beta and keep full 1M context.  See PR #17680 for the
-                    # original report (we chose reactive recovery over the
-                    # proposed unconditional omit so capable subscriptions
-                    # don't silently lose the capability).
-                    if (
-                        classified.reason == FailoverReason.oauth_long_context_beta_forbidden
-                        and self.api_mode == "anthropic_messages"
-                        and self._is_anthropic_oauth
-                        and not oauth_1m_beta_retry_attempted
-                    ):
-                        oauth_1m_beta_retry_attempted = True
-                        if not getattr(self, "_oauth_1m_beta_disabled", False):
-                            self._oauth_1m_beta_disabled = True
+                            if not pool_may_recover:
+                                self._emit_status("⚠️ Rate limited — switching to fallback provider...")
+                                if self._try_activate_fallback(reason=classified.reason):
+                                    retry_count = 0
+                                    compression_attempts = 0
+                                    primary_recovery_attempted = False
+                                    continue
+    
+                        # ── Nous Portal: record rate limit & skip retries ─────
+                        # When Nous returns a 429 that is a genuine account-
+                        # level rate limit, record the reset time to a shared
+                        # file so ALL sessions (cron, gateway, auxiliary) know
+                        # not to pile on, then skip further retries -- each
+                        # one burns another RPH request and deepens the hole.
+                        # The retry loop's top-of-iteration guard will catch
+                        # this on the next pass and try fallback or bail.
+                        #
+                        # IMPORTANT: Nous Portal multiplexes multiple upstream
+                        # providers (DeepSeek, Kimi, MiMo, Hermes).  A 429 can
+                        # also mean an UPSTREAM provider is out of capacity
+                        # for one specific model -- transient, clears in
+                        # seconds, nothing to do with the caller's quota.
+                        # Tripping the cross-session breaker on that would
+                        # block every Nous model for minutes.  We use
+                        # ``is_genuine_nous_rate_limit`` to tell the two
+                        # apart via the 429's own x-ratelimit-* headers and
+                        # the last-known-good state captured on the previous
+                        # successful response.
+                        if (
+                            is_rate_limited
+                            and self.provider == "nous"
+                            and classified.reason == FailoverReason.rate_limit
+                            and not recovered_with_pool
+                        ):
+                            _genuine_nous_rate_limit = False
                             try:
-                                self._anthropic_client.close()
+                                from agent.nous_rate_guard import (
+                                    is_genuine_nous_rate_limit,
+                                    record_nous_rate_limit,
+                                )
+                                _err_resp = getattr(api_error, "response", None)
+                                _err_hdrs = (
+                                    getattr(_err_resp, "headers", None)
+                                    if _err_resp else None
+                                )
+                                _genuine_nous_rate_limit = is_genuine_nous_rate_limit(
+                                    headers=_err_hdrs,
+                                    last_known_state=self._rate_limit_state,
+                                )
+                                if _genuine_nous_rate_limit:
+                                    record_nous_rate_limit(
+                                        headers=_err_hdrs,
+                                        error_context=error_context,
+                                    )
+                                else:
+                                    logging.info(
+                                        "Nous 429 looks like upstream capacity "
+                                        "(no exhausted bucket in headers or "
+                                        "last-known state) -- not tripping "
+                                        "cross-session breaker."
+                                    )
                             except Exception:
                                 pass
-                            self._rebuild_anthropic_client()
-                            self._vprint(
-                                f"{self.log_prefix}🔕 OAuth subscription doesn't support "
-                                f"the 1M-context beta — disabled for this session and retrying...",
-                                force=True,
-                            )
-                            continue
-
-                    if (
-                        self.api_mode == "codex_responses"
-                        and self.provider == "openai-codex"
-                        and status_code == 401
-                        and not codex_auth_retry_attempted
-                    ):
-                        codex_auth_retry_attempted = True
-                        if self._try_refresh_codex_client_credentials(force=True):
-                            self._vprint(f"{self.log_prefix}🔐 Codex auth refreshed after 401. Retrying request...")
-                            continue
-                    if (
-                        self.api_mode == "chat_completions"
-                        and self.provider == "nous"
-                        and status_code == 401
-                        and not nous_auth_retry_attempted
-                    ):
-                        nous_auth_retry_attempted = True
-                        if self._try_refresh_nous_client_credentials(force=True):
-                            print(f"{self.log_prefix}🔐 Nous agent key refreshed after 401. Retrying request...")
-                            continue
-                        # Credential refresh didn't help — show diagnostic info.
-                        # Most common causes: Portal OAuth expired/revoked,
-                        # account out of credits, or agent key blocked.
-                        from hermes_constants import display_hermes_home as _dhh_fn
-                        _dhh = _dhh_fn()
-                        _body_text = ""
-                        try:
-                            _body = getattr(api_error, "body", None) or getattr(api_error, "response", None)
-                            if _body is not None:
-                                _body_text = str(_body)[:200]
-                        except Exception:
-                            pass
-                        print(f"{self.log_prefix}🔐 Nous 401 — Portal authentication failed.")
-                        if _body_text:
-                            print(f"{self.log_prefix}   Response: {_body_text}")
-                        print(f"{self.log_prefix}   Most likely: Portal OAuth expired, account out of credits, or agent key revoked.")
-                        print(f"{self.log_prefix}   Troubleshooting:")
-                        print(f"{self.log_prefix}     • Re-authenticate: hermes login --provider nous")
-                        print(f"{self.log_prefix}     • Check credits / billing: https://portal.nousresearch.com")
-                        print(f"{self.log_prefix}     • Verify stored credentials: {_dhh}/auth.json")
-                        print(f"{self.log_prefix}     • Switch providers temporarily: /model <model> --provider openrouter")
-                    if (
-                        self.provider == "copilot"
-                        and status_code == 401
-                        and not copilot_auth_retry_attempted
-                    ):
-                        copilot_auth_retry_attempted = True
-                        if self._try_refresh_copilot_client_credentials():
-                            self._vprint(f"{self.log_prefix}🔐 Copilot credentials refreshed after 401. Retrying request...")
-                            continue
-                    if (
-                        self.api_mode == "anthropic_messages"
-                        and status_code == 401
-                        and hasattr(self, '_anthropic_api_key')
-                        and not anthropic_auth_retry_attempted
-                    ):
-                        anthropic_auth_retry_attempted = True
-                        from agent.anthropic_adapter import _is_oauth_token
-                        if self._try_refresh_anthropic_client_credentials():
-                            print(f"{self.log_prefix}🔐 Anthropic credentials refreshed after 401. Retrying request...")
-                            continue
-                        # Credential refresh didn't help — show diagnostic info
-                        key = self._anthropic_api_key
-                        auth_method = "Bearer (OAuth/setup-token)" if _is_oauth_token(key) else "x-api-key (API key)"
-                        print(f"{self.log_prefix}🔐 Anthropic 401 — authentication failed.")
-                        print(f"{self.log_prefix}   Auth method: {auth_method}")
-                        print(f"{self.log_prefix}   Token prefix: {key[:12]}..." if key and len(key) > 12 else f"{self.log_prefix}   Token: (empty or short)")
-                        print(f"{self.log_prefix}   Troubleshooting:")
-                        from hermes_constants import display_hermes_home as _dhh_fn
-                        _dhh = _dhh_fn()
-                        print(f"{self.log_prefix}     • Check ANTHROPIC_TOKEN in {_dhh}/.env for Hermes-managed OAuth/setup tokens")
-                        print(f"{self.log_prefix}     • Check ANTHROPIC_API_KEY in {_dhh}/.env for API keys or legacy token values")
-                        print(f"{self.log_prefix}     • For API keys: verify at https://platform.claude.com/settings/keys")
-                        print(f"{self.log_prefix}     • For Claude Code: run 'claude /login' to refresh, then retry")
-                        print(f"{self.log_prefix}     • Legacy cleanup: hermes config set ANTHROPIC_TOKEN \"\"")
-                        print(f"{self.log_prefix}     • Clear stale keys: hermes config set ANTHROPIC_API_KEY \"\"")
-
-                    # ── Thinking block signature recovery ─────────────────
-                    # Anthropic signs thinking blocks against the full turn
-                    # content.  Any upstream mutation (context compression,
-                    # session truncation, message merging) invalidates the
-                    # signature → HTTP 400.  Recovery: strip reasoning_details
-                    # from all messages so the next retry sends no thinking
-                    # blocks at all.  One-shot — don't retry infinitely.
-                    if (
-                        classified.reason == FailoverReason.thinking_signature
-                        and not thinking_sig_retry_attempted
-                    ):
-                        thinking_sig_retry_attempted = True
-                        for _m in messages:
-                            if isinstance(_m, dict):
-                                _m.pop("reasoning_details", None)
-                        self._vprint(
-                            f"{self.log_prefix}⚠️  Thinking block signature invalid — "
-                            f"stripped all thinking blocks, retrying...",
-                            force=True,
+                            if _genuine_nous_rate_limit:
+                                # Skip straight to max_retries -- the
+                                # top-of-loop guard will handle fallback or
+                                # bail cleanly.
+                                retry_count = max_retries
+                                continue
+                            # Upstream capacity 429: fall through to normal
+                            # retry logic.  A different model (or the same
+                            # model a moment later) will typically succeed.
+    
+                        is_payload_too_large = (
+                            classified.reason == FailoverReason.payload_too_large
                         )
-                        logging.warning(
-                            "%sThinking block signature recovery: stripped "
-                            "reasoning_details from %d messages",
-                            self.log_prefix, len(messages),
-                        )
-                        continue
-
-                    # ── llama.cpp grammar-parse recovery ──────────────────
-                    # llama.cpp's ``json-schema-to-grammar`` converter rejects
-                    # regex escape classes (``\d``, ``\w``, ``\s``) and most
-                    # ``format`` values in tool schemas.  MCP servers emit
-                    # these routinely for date/phone/email params.  Recovery:
-                    # strip ``pattern``/``format`` from ``self.tools`` and
-                    # retry once.  We keep the keywords by default so cloud
-                    # providers get the full prompting hints; this branch
-                    # fires only for users on llama.cpp's OAI server.
-                    if (
-                        classified.reason == FailoverReason.llama_cpp_grammar_pattern
-                        and not llama_cpp_grammar_retry_attempted
-                    ):
-                        llama_cpp_grammar_retry_attempted = True
-                        try:
-                            from tools.schema_sanitizer import strip_pattern_and_format
-                            _, _stripped = strip_pattern_and_format(self.tools)
-                        except Exception as _strip_exc:  # pragma: no cover — defensive
-                            logging.warning(
-                                "%sllama.cpp grammar recovery: strip helper failed: %s",
-                                self.log_prefix, _strip_exc,
-                            )
-                            _stripped = 0
-                        if _stripped:
-                            self._vprint(
-                                f"{self.log_prefix}⚠️  llama.cpp rejected tool schema grammar — "
-                                f"stripped {_stripped} pattern/format keyword(s), retrying...",
-                                force=True,
-                            )
-                            logging.warning(
-                                "%sllama.cpp grammar recovery: stripped %d "
-                                "pattern/format keyword(s) from tool schemas",
-                                self.log_prefix, _stripped,
-                            )
-                            continue
-                        # No keywords found to strip — fall through to normal
-                        # retry path rather than loop forever on the same error.
-                        logging.warning(
-                            "%sllama.cpp grammar error but no pattern/format "
-                            "keywords to strip — falling through to normal retry",
-                            self.log_prefix,
-                        )
-
-                    retry_count += 1
-                    elapsed_time = time.time() - api_start_time
-                    self._touch_activity(
-                        f"API error recovery (attempt {retry_count}/{max_retries})"
-                    )
-                    
-                    error_type = type(api_error).__name__
-                    error_msg = str(api_error).lower()
-                    _error_summary = self._summarize_api_error(api_error)
-                    logger.warning(
-                        "API call failed (attempt %s/%s) error_type=%s %s summary=%s",
-                        retry_count,
-                        max_retries,
-                        error_type,
-                        self._client_log_context(),
-                        _error_summary,
-                    )
-
-                    _provider = getattr(self, "provider", "unknown")
-                    _base = getattr(self, "base_url", "unknown")
-                    _model = getattr(self, "model", "unknown")
-                    _status_code_str = f" [HTTP {status_code}]" if status_code else ""
-                    self._vprint(f"{self.log_prefix}⚠️  API call failed (attempt {retry_count}/{max_retries}): {error_type}{_status_code_str}", force=True)
-                    self._vprint(f"{self.log_prefix}   🔌 Provider: {_provider}  Model: {_model}", force=True)
-                    self._vprint(f"{self.log_prefix}   🌐 Endpoint: {_base}", force=True)
-                    self._vprint(f"{self.log_prefix}   📝 Error: {_error_summary}", force=True)
-                    if status_code and status_code < 500:
-                        _err_body = getattr(api_error, "body", None)
-                        _err_body_str = str(_err_body)[:300] if _err_body else None
-                        if _err_body_str:
-                            self._vprint(f"{self.log_prefix}   📋 Details: {_err_body_str}", force=True)
-                    self._vprint(f"{self.log_prefix}   ⏱️  Elapsed: {elapsed_time:.2f}s  Context: {len(api_messages)} msgs, ~{approx_tokens:,} tokens")
-
-                    # Actionable hint for OpenRouter "no tool endpoints" error.
-                    # This fires regardless of whether fallback succeeds — the
-                    # user needs to know WHY their model failed so they can fix
-                    # their provider routing, not just silently fall back.
-                    if (
-                        self._is_openrouter_url()
-                        and "support tool use" in error_msg
-                    ):
-                        self._vprint(
-                            f"{self.log_prefix}   💡 No OpenRouter providers for {_model} support tool calling with your current settings.",
-                            force=True,
-                        )
-                        if self.providers_allowed:
-                            self._vprint(
-                                f"{self.log_prefix}      Your provider_routing.only restriction is filtering out tool-capable providers.",
-                                force=True,
-                            )
-                            self._vprint(
-                                f"{self.log_prefix}      Try removing the restriction or adding providers that support tools for this model.",
-                                force=True,
-                            )
-                        self._vprint(
-                            f"{self.log_prefix}      Check which providers support tools: https://openrouter.ai/models/{_model}",
-                            force=True,
-                        )
-
-                    # Check for interrupt before deciding to retry
-                    if self._interrupt_requested:
-                        self._vprint(f"{self.log_prefix}⚡ Interrupt detected during error handling, aborting retries.", force=True)
-                        self._persist_session(messages, conversation_history)
-                        self.clear_interrupt()
-                        return {
-                            "final_response": f"Operation interrupted: handling API error ({error_type}: {self._clean_error_message(str(api_error))}).",
-                            "messages": messages,
-                            "api_calls": api_call_count,
-                            "completed": False,
-                            "interrupted": True,
-                        }
-                    
-                    # Check for 413 payload-too-large BEFORE generic 4xx handler.
-                    # A 413 is a payload-size error — the correct response is to
-                    # compress history and retry, not abort immediately.
-                    status_code = getattr(api_error, "status_code", None)
-
-                    # ── Anthropic Sonnet long-context tier gate ───────────
-                    # Anthropic returns HTTP 429 "Extra usage is required for
-                    # long context requests" when a Claude Max (or similar)
-                    # subscription doesn't include the 1M-context tier.  This
-                    # is NOT a transient rate limit — retrying or switching
-                    # credentials won't help.  Reduce context to 200k (the
-                    # standard tier) and compress.
-                    if classified.reason == FailoverReason.long_context_tier:
-                        _reduced_ctx = 200000
-                        compressor = self.context_compressor
-                        old_ctx = compressor.context_length
-                        if old_ctx > _reduced_ctx:
-                            compressor.update_model(
-                                model=self.model,
-                                context_length=_reduced_ctx,
-                                base_url=self.base_url,
-                                api_key=getattr(self, "api_key", ""),
-                                provider=self.provider,
-                            )
-                            # Context probing flags — only set on built-in
-                            # compressor (plugin engines manage their own).
-                            if hasattr(compressor, "_context_probed"):
-                                compressor._context_probed = True
-                                # Don't persist — this is a subscription-tier
-                                # limitation, not a model capability.  If the
-                                # user later enables extra usage the 1M limit
-                                # should come back automatically.
-                                compressor._context_probe_persistable = False
-                            self._vprint(
-                                f"{self.log_prefix}⚠️  Anthropic long-context tier "
-                                f"requires extra usage — reducing context: "
-                                f"{old_ctx:,} → {_reduced_ctx:,} tokens",
-                                force=True,
-                            )
-
-                        compression_attempts += 1
-                        if compression_attempts <= max_compression_attempts:
+    
+                        if is_payload_too_large:
+                            compression_attempts += 1
+                            if compression_attempts > max_compression_attempts:
+                                self._vprint(f"{self.log_prefix}❌ Max compression attempts ({max_compression_attempts}) reached for payload-too-large error.", force=True)
+                                self._vprint(f"{self.log_prefix}   💡 Try /new to start a fresh conversation, or /compress to retry compression.", force=True)
+                                logging.error(f"{self.log_prefix}413 compression failed after {max_compression_attempts} attempts.")
+                                self._persist_session(messages, conversation_history)
+                                return {
+                                    "messages": messages,
+                                    "completed": False,
+                                    "api_calls": api_call_count,
+                                    "error": f"Request payload too large: max compression attempts ({max_compression_attempts}) reached.",
+                                    "partial": True,
+                                    "failed": True,
+                                    "compression_exhausted": True,
+                                }
+                            self._emit_status(f"⚠️  Request payload too large (413) — compression attempt {compression_attempts}/{max_compression_attempts}...")
+    
                             original_len = len(messages)
                             messages, active_system_prompt = self._compress_context(
-                                messages, system_message,
-                                approx_tokens=approx_tokens,
+                                messages, system_message, approx_tokens=approx_tokens,
                                 task_id=effective_task_id,
                             )
                             # Compression created a new session — clear history
                             # so _flush_messages_to_session_db writes compressed
                             # messages to the new session, not skipping them.
                             conversation_history = None
-                            if len(messages) < original_len or old_ctx > _reduced_ctx:
-                                self._emit_status(
-                                    f"🗜️ Context reduced to {_reduced_ctx:,} tokens "
-                                    f"(was {old_ctx:,}), retrying..."
-                                )
-                                time.sleep(2)
+    
+                            if len(messages) < original_len:
+                                self._emit_status(f"🗜️ Compressed {original_len} → {len(messages)} messages, retrying...")
+                                time.sleep(2)  # Brief pause between compression retries
                                 restart_with_compressed_messages = True
                                 break
-                        # Fall through to normal error handling if compression
-                        # is exhausted or didn't help.
-
-                    # Eager fallback for rate-limit errors (429 or quota exhaustion).
-                    # When a fallback model is configured, switch immediately instead
-                    # of burning through retries with exponential backoff -- the
-                    # primary provider won't recover within the retry window.
-                    is_rate_limited = classified.reason in {
-                        FailoverReason.rate_limit,
-                        FailoverReason.billing,
-                    }
-                    if is_rate_limited and self._fallback_index < len(self._fallback_chain):
-                        # Don't eagerly fallback if credential pool rotation may
-                        # still recover.  See _pool_may_recover_from_rate_limit
-                        # for the single-credential-pool and CloudCode-quota
-                        # exceptions.  Fixes #11314 and #13636.
-                        pool_may_recover = _pool_may_recover_from_rate_limit(
-                            self._credential_pool,
-                            provider=self.provider,
-                            base_url=getattr(self, "base_url", None),
+                            else:
+                                self._vprint(f"{self.log_prefix}❌ Payload too large and cannot compress further.", force=True)
+                                self._vprint(f"{self.log_prefix}   💡 Try /new to start a fresh conversation, or /compress to retry compression.", force=True)
+                                logging.error(f"{self.log_prefix}413 payload too large. Cannot compress further.")
+                                self._persist_session(messages, conversation_history)
+                                return {
+                                    "messages": messages,
+                                    "completed": False,
+                                    "api_calls": api_call_count,
+                                    "error": "Request payload too large (413). Cannot compress further.",
+                                    "partial": True,
+                                    "failed": True,
+                                    "compression_exhausted": True,
+                                }
+    
+                        # Check for context-length errors BEFORE generic 4xx handler.
+                        # The classifier detects context overflow from: explicit error
+                        # messages, generic 400 + large session heuristic (#1630), and
+                        # server disconnect + large session pattern (#2153).
+                        is_context_length_error = (
+                            classified.reason == FailoverReason.context_overflow
                         )
-                        if not pool_may_recover:
-                            self._emit_status("⚠️ Rate limited — switching to fallback provider...")
-                            if self._try_activate_fallback(reason=classified.reason):
-                                retry_count = 0
-                                compression_attempts = 0
-                                primary_recovery_attempted = False
-                                continue
-
-                    # ── Nous Portal: record rate limit & skip retries ─────
-                    # When Nous returns a 429 that is a genuine account-
-                    # level rate limit, record the reset time to a shared
-                    # file so ALL sessions (cron, gateway, auxiliary) know
-                    # not to pile on, then skip further retries -- each
-                    # one burns another RPH request and deepens the hole.
-                    # The retry loop's top-of-iteration guard will catch
-                    # this on the next pass and try fallback or bail.
-                    #
-                    # IMPORTANT: Nous Portal multiplexes multiple upstream
-                    # providers (DeepSeek, Kimi, MiMo, Hermes).  A 429 can
-                    # also mean an UPSTREAM provider is out of capacity
-                    # for one specific model -- transient, clears in
-                    # seconds, nothing to do with the caller's quota.
-                    # Tripping the cross-session breaker on that would
-                    # block every Nous model for minutes.  We use
-                    # ``is_genuine_nous_rate_limit`` to tell the two
-                    # apart via the 429's own x-ratelimit-* headers and
-                    # the last-known-good state captured on the previous
-                    # successful response.
-                    if (
-                        is_rate_limited
-                        and self.provider == "nous"
-                        and classified.reason == FailoverReason.rate_limit
-                        and not recovered_with_pool
-                    ):
-                        _genuine_nous_rate_limit = False
-                        try:
-                            from agent.nous_rate_guard import (
-                                is_genuine_nous_rate_limit,
-                                record_nous_rate_limit,
+    
+                        if is_context_length_error:
+                            compressor = self.context_compressor
+                            old_ctx = compressor.context_length
+    
+                            # ── Distinguish two very different errors ───────────
+                            # 1. "Prompt too long": the INPUT exceeds the context window.
+                            #    Fix: reduce context_length + compress history.
+                            # 2. "max_tokens too large": input is fine, but
+                            #    input_tokens + requested max_tokens > context_window.
+                            #    Fix: reduce max_tokens (the OUTPUT cap) for this call.
+                            #    Do NOT shrink context_length — the window is unchanged.
+                            #
+                            # Note: max_tokens = output token cap (one response).
+                            #       context_length = total window (input + output combined).
+                            available_out = parse_available_output_tokens_from_error(error_msg)
+                            if available_out is not None:
+                                # Error is purely about the output cap being too large.
+                                # Cap output to the available space and retry without
+                                # touching context_length or triggering compression.
+                                safe_out = max(1, available_out - 64)  # small safety margin
+                                self._ephemeral_max_output_tokens = safe_out
+                                self._vprint(
+                                    f"{self.log_prefix}⚠️  Output cap too large for current prompt — "
+                                    f"retrying with max_tokens={safe_out:,} "
+                                    f"(available_tokens={available_out:,}; context_length unchanged at {old_ctx:,})",
+                                    force=True,
+                                )
+                                # Still count against compression_attempts so we don't
+                                # loop forever if the error keeps recurring.
+                                compression_attempts += 1
+                                if compression_attempts > max_compression_attempts:
+                                    self._vprint(f"{self.log_prefix}❌ Max compression attempts ({max_compression_attempts}) reached.", force=True)
+                                    self._vprint(f"{self.log_prefix}   💡 Try /new to start a fresh conversation, or /compress to retry compression.", force=True)
+                                    logging.error(f"{self.log_prefix}Context compression failed after {max_compression_attempts} attempts.")
+                                    self._persist_session(messages, conversation_history)
+                                    return {
+                                        "messages": messages,
+                                        "completed": False,
+                                        "api_calls": api_call_count,
+                                        "error": f"Context length exceeded: max compression attempts ({max_compression_attempts}) reached.",
+                                        "partial": True,
+                                        "failed": True,
+                                        "compression_exhausted": True,
+                                    }
+                                restart_with_compressed_messages = True
+                                break
+    
+                            # Error is about the INPUT being too large — reduce context_length.
+                            # Try to parse the actual limit from the error message
+                            parsed_limit = parse_context_limit_from_error(error_msg)
+                            _provider_lower = (getattr(self, "provider", "") or "").lower()
+                            _base_lower = (getattr(self, "base_url", "") or "").rstrip("/").lower()
+                            is_minimax_provider = (
+                                _provider_lower in {"minimax", "minimax-cn"}
+                                or _base_lower.startswith((
+                                    "https://api.minimax.io/anthropic",
+                                    "https://api.minimaxi.com/anthropic",
+                                ))
                             )
-                            _err_resp = getattr(api_error, "response", None)
-                            _err_hdrs = (
-                                getattr(_err_resp, "headers", None)
-                                if _err_resp else None
+                            minimax_delta_only_overflow = (
+                                is_minimax_provider
+                                and parsed_limit is None
+                                and "context window exceeds limit (" in error_msg
                             )
-                            _genuine_nous_rate_limit = is_genuine_nous_rate_limit(
-                                headers=_err_hdrs,
-                                last_known_state=self._rate_limit_state,
-                            )
-                            if _genuine_nous_rate_limit:
-                                record_nous_rate_limit(
-                                    headers=_err_hdrs,
-                                    error_context=error_context,
+                            if parsed_limit and parsed_limit < old_ctx:
+                                new_ctx = parsed_limit
+                                self._vprint(f"{self.log_prefix}Context limit detected from API: {new_ctx:,} tokens (was {old_ctx:,})", force=True)
+                            elif minimax_delta_only_overflow:
+                                new_ctx = old_ctx
+                                self._vprint(
+                                    f"{self.log_prefix}Provider reported overflow amount only; "
+                                    f"keeping context_length at {old_ctx:,} tokens and compressing.",
+                                    force=True,
                                 )
                             else:
-                                logging.info(
-                                    "Nous 429 looks like upstream capacity "
-                                    "(no exhausted bucket in headers or "
-                                    "last-known state) -- not tripping "
-                                    "cross-session breaker."
+                                # Step down to the next probe tier
+                                new_ctx = get_next_probe_tier(old_ctx)
+    
+                            if new_ctx and new_ctx < old_ctx:
+                                compressor.update_model(
+                                    model=self.model,
+                                    context_length=new_ctx,
+                                    base_url=self.base_url,
+                                    api_key=getattr(self, "api_key", ""),
+                                    provider=self.provider,
                                 )
-                        except Exception:
-                            pass
-                        if _genuine_nous_rate_limit:
-                            # Skip straight to max_retries -- the
-                            # top-of-loop guard will handle fallback or
-                            # bail cleanly.
-                            retry_count = max_retries
-                            continue
-                        # Upstream capacity 429: fall through to normal
-                        # retry logic.  A different model (or the same
-                        # model a moment later) will typically succeed.
-
-                    is_payload_too_large = (
-                        classified.reason == FailoverReason.payload_too_large
-                    )
-
-                    if is_payload_too_large:
-                        compression_attempts += 1
-                        if compression_attempts > max_compression_attempts:
-                            self._vprint(f"{self.log_prefix}❌ Max compression attempts ({max_compression_attempts}) reached for payload-too-large error.", force=True)
-                            self._vprint(f"{self.log_prefix}   💡 Try /new to start a fresh conversation, or /compress to retry compression.", force=True)
-                            logging.error(f"{self.log_prefix}413 compression failed after {max_compression_attempts} attempts.")
-                            self._persist_session(messages, conversation_history)
-                            return {
-                                "messages": messages,
-                                "completed": False,
-                                "api_calls": api_call_count,
-                                "error": f"Request payload too large: max compression attempts ({max_compression_attempts}) reached.",
-                                "partial": True,
-                                "failed": True,
-                                "compression_exhausted": True,
-                            }
-                        self._emit_status(f"⚠️  Request payload too large (413) — compression attempt {compression_attempts}/{max_compression_attempts}...")
-
-                        original_len = len(messages)
-                        messages, active_system_prompt = self._compress_context(
-                            messages, system_message, approx_tokens=approx_tokens,
-                            task_id=effective_task_id,
-                        )
-                        # Compression created a new session — clear history
-                        # so _flush_messages_to_session_db writes compressed
-                        # messages to the new session, not skipping them.
-                        conversation_history = None
-
-                        if len(messages) < original_len:
-                            self._emit_status(f"🗜️ Compressed {original_len} → {len(messages)} messages, retrying...")
-                            time.sleep(2)  # Brief pause between compression retries
-                            restart_with_compressed_messages = True
-                            break
-                        else:
-                            self._vprint(f"{self.log_prefix}❌ Payload too large and cannot compress further.", force=True)
-                            self._vprint(f"{self.log_prefix}   💡 Try /new to start a fresh conversation, or /compress to retry compression.", force=True)
-                            logging.error(f"{self.log_prefix}413 payload too large. Cannot compress further.")
-                            self._persist_session(messages, conversation_history)
-                            return {
-                                "messages": messages,
-                                "completed": False,
-                                "api_calls": api_call_count,
-                                "error": "Request payload too large (413). Cannot compress further.",
-                                "partial": True,
-                                "failed": True,
-                                "compression_exhausted": True,
-                            }
-
-                    # Check for context-length errors BEFORE generic 4xx handler.
-                    # The classifier detects context overflow from: explicit error
-                    # messages, generic 400 + large session heuristic (#1630), and
-                    # server disconnect + large session pattern (#2153).
-                    is_context_length_error = (
-                        classified.reason == FailoverReason.context_overflow
-                    )
-
-                    if is_context_length_error:
-                        compressor = self.context_compressor
-                        old_ctx = compressor.context_length
-
-                        # ── Distinguish two very different errors ───────────
-                        # 1. "Prompt too long": the INPUT exceeds the context window.
-                        #    Fix: reduce context_length + compress history.
-                        # 2. "max_tokens too large": input is fine, but
-                        #    input_tokens + requested max_tokens > context_window.
-                        #    Fix: reduce max_tokens (the OUTPUT cap) for this call.
-                        #    Do NOT shrink context_length — the window is unchanged.
-                        #
-                        # Note: max_tokens = output token cap (one response).
-                        #       context_length = total window (input + output combined).
-                        available_out = parse_available_output_tokens_from_error(error_msg)
-                        if available_out is not None:
-                            # Error is purely about the output cap being too large.
-                            # Cap output to the available space and retry without
-                            # touching context_length or triggering compression.
-                            safe_out = max(1, available_out - 64)  # small safety margin
-                            self._ephemeral_max_output_tokens = safe_out
-                            self._vprint(
-                                f"{self.log_prefix}⚠️  Output cap too large for current prompt — "
-                                f"retrying with max_tokens={safe_out:,} "
-                                f"(available_tokens={available_out:,}; context_length unchanged at {old_ctx:,})",
-                                force=True,
-                            )
-                            # Still count against compression_attempts so we don't
-                            # loop forever if the error keeps recurring.
+                                # Context probing flags — only set on built-in
+                                # compressor (plugin engines manage their own).
+                                if hasattr(compressor, "_context_probed"):
+                                    compressor._context_probed = True
+                                    # Only persist limits parsed from the provider's
+                                    # error message (a real number).  Guessed fallback
+                                    # tiers from get_next_probe_tier() should stay
+                                    # in-memory only — persisting them pollutes the
+                                    # cache with wrong values.
+                                    compressor._context_probe_persistable = bool(
+                                        parsed_limit and parsed_limit == new_ctx
+                                    )
+                                self._vprint(f"{self.log_prefix}⚠️  Context length exceeded — stepping down: {old_ctx:,} → {new_ctx:,} tokens", force=True)
+                            else:
+                                self._vprint(f"{self.log_prefix}⚠️  Context length exceeded at minimum tier — attempting compression...", force=True)
+    
                             compression_attempts += 1
                             if compression_attempts > max_compression_attempts:
                                 self._vprint(f"{self.log_prefix}❌ Max compression attempts ({max_compression_attempts}) reached.", force=True)
@@ -13999,1306 +14216,1233 @@ class AIAgent:
                                     "failed": True,
                                     "compression_exhausted": True,
                                 }
-                            restart_with_compressed_messages = True
-                            break
-
-                        # Error is about the INPUT being too large — reduce context_length.
-                        # Try to parse the actual limit from the error message
-                        parsed_limit = parse_context_limit_from_error(error_msg)
-                        _provider_lower = (getattr(self, "provider", "") or "").lower()
-                        _base_lower = (getattr(self, "base_url", "") or "").rstrip("/").lower()
-                        is_minimax_provider = (
-                            _provider_lower in {"minimax", "minimax-cn"}
-                            or _base_lower.startswith((
-                                "https://api.minimax.io/anthropic",
-                                "https://api.minimaxi.com/anthropic",
-                            ))
-                        )
-                        minimax_delta_only_overflow = (
-                            is_minimax_provider
-                            and parsed_limit is None
-                            and "context window exceeds limit (" in error_msg
-                        )
-                        if parsed_limit and parsed_limit < old_ctx:
-                            new_ctx = parsed_limit
-                            self._vprint(f"{self.log_prefix}Context limit detected from API: {new_ctx:,} tokens (was {old_ctx:,})", force=True)
-                        elif minimax_delta_only_overflow:
-                            new_ctx = old_ctx
-                            self._vprint(
-                                f"{self.log_prefix}Provider reported overflow amount only; "
-                                f"keeping context_length at {old_ctx:,} tokens and compressing.",
-                                force=True,
+                            self._emit_status(f"🗜️ Context too large (~{approx_tokens:,} tokens) — compressing ({compression_attempts}/{max_compression_attempts})...")
+    
+                            original_len = len(messages)
+                            messages, active_system_prompt = self._compress_context(
+                                messages, system_message, approx_tokens=approx_tokens,
+                                task_id=effective_task_id,
                             )
-                        else:
-                            # Step down to the next probe tier
-                            new_ctx = get_next_probe_tier(old_ctx)
-
-                        if new_ctx and new_ctx < old_ctx:
-                            compressor.update_model(
-                                model=self.model,
-                                context_length=new_ctx,
-                                base_url=self.base_url,
-                                api_key=getattr(self, "api_key", ""),
-                                provider=self.provider,
-                            )
-                            # Context probing flags — only set on built-in
-                            # compressor (plugin engines manage their own).
-                            if hasattr(compressor, "_context_probed"):
-                                compressor._context_probed = True
-                                # Only persist limits parsed from the provider's
-                                # error message (a real number).  Guessed fallback
-                                # tiers from get_next_probe_tier() should stay
-                                # in-memory only — persisting them pollutes the
-                                # cache with wrong values.
-                                compressor._context_probe_persistable = bool(
-                                    parsed_limit and parsed_limit == new_ctx
-                                )
-                            self._vprint(f"{self.log_prefix}⚠️  Context length exceeded — stepping down: {old_ctx:,} → {new_ctx:,} tokens", force=True)
-                        else:
-                            self._vprint(f"{self.log_prefix}⚠️  Context length exceeded at minimum tier — attempting compression...", force=True)
-
-                        compression_attempts += 1
-                        if compression_attempts > max_compression_attempts:
-                            self._vprint(f"{self.log_prefix}❌ Max compression attempts ({max_compression_attempts}) reached.", force=True)
-                            self._vprint(f"{self.log_prefix}   💡 Try /new to start a fresh conversation, or /compress to retry compression.", force=True)
-                            logging.error(f"{self.log_prefix}Context compression failed after {max_compression_attempts} attempts.")
-                            self._persist_session(messages, conversation_history)
-                            return {
-                                "messages": messages,
-                                "completed": False,
-                                "api_calls": api_call_count,
-                                "error": f"Context length exceeded: max compression attempts ({max_compression_attempts}) reached.",
-                                "partial": True,
-                                "failed": True,
-                                "compression_exhausted": True,
-                            }
-                        self._emit_status(f"🗜️ Context too large (~{approx_tokens:,} tokens) — compressing ({compression_attempts}/{max_compression_attempts})...")
-
-                        original_len = len(messages)
-                        messages, active_system_prompt = self._compress_context(
-                            messages, system_message, approx_tokens=approx_tokens,
-                            task_id=effective_task_id,
-                        )
-                        # Compression created a new session — clear history
-                        # so _flush_messages_to_session_db writes compressed
-                        # messages to the new session, not skipping them.
-                        conversation_history = None
-
-                        if len(messages) < original_len or new_ctx and new_ctx < old_ctx:
-                            if len(messages) < original_len:
-                                self._emit_status(f"🗜️ Compressed {original_len} → {len(messages)} messages, retrying...")
-                            time.sleep(2)  # Brief pause between compression retries
-                            restart_with_compressed_messages = True
-                            break
-                        else:
-                            # Can't compress further and already at minimum tier
-                            self._vprint(f"{self.log_prefix}❌ Context length exceeded and cannot compress further.", force=True)
-                            self._vprint(f"{self.log_prefix}   💡 The conversation has accumulated too much content. Try /new to start fresh, or /compress to manually trigger compression.", force=True)
-                            logging.error(f"{self.log_prefix}Context length exceeded: {approx_tokens:,} tokens. Cannot compress further.")
-                            self._persist_session(messages, conversation_history)
-                            return {
-                                "messages": messages,
-                                "completed": False,
-                                "api_calls": api_call_count,
-                                "error": f"Context length exceeded ({approx_tokens:,} tokens). Cannot compress further.",
-                                "partial": True,
-                                "failed": True,
-                                "compression_exhausted": True,
-                            }
-
-                    # Check for non-retryable client errors.  The classifier
-                    # already accounts for 413, 429, 529 (transient), context
-                    # overflow, and generic-400 heuristics.  Local validation
-                    # errors (ValueError, TypeError) are programming bugs.
-                    # Exclude UnicodeEncodeError — it's a ValueError subclass
-                    # but is handled separately by the surrogate sanitization
-                    # path above.  Exclude json.JSONDecodeError — also a
-                    # ValueError subclass, but it indicates a transient
-                    # provider/network failure (malformed response body,
-                    # truncated stream, routing layer corruption), not a
-                    # local programming bug, and should be retried (#14782).
-                    is_local_validation_error = (
-                        isinstance(api_error, (ValueError, TypeError))
-                        and not isinstance(
-                            api_error, (UnicodeEncodeError, json.JSONDecodeError)
-                        )
-                        # ssl.SSLError (and its subclass SSLCertVerificationError)
-                        # inherits from OSError *and* ValueError via Python MRO,
-                        # so the isinstance(ValueError) check above would
-                        # misclassify a TLS transport failure as a local
-                        # programming bug and abort without retrying.  Exclude
-                        # ssl.SSLError explicitly so the error classifier's
-                        # retryable=True mapping takes effect instead.
-                        and not isinstance(api_error, ssl.SSLError)
-                    )
-                    is_client_error = (
-                        is_local_validation_error
-                        or (
-                            not classified.retryable
-                            and not classified.should_compress
-                            and classified.reason not in {
-                                FailoverReason.rate_limit,
-                                FailoverReason.billing,
-                                FailoverReason.overloaded,
-                                FailoverReason.context_overflow,
-                                FailoverReason.payload_too_large,
-                                FailoverReason.long_context_tier,
-                                FailoverReason.thinking_signature,
-                            }
-                        )
-                    ) and not is_context_length_error
-
-                    if is_client_error:
-                        # Try fallback before aborting — a different provider
-                        # may not have the same issue (rate limit, auth, etc.)
-                        self._emit_status(f"⚠️ Non-retryable error (HTTP {status_code}) — trying fallback...")
-                        if self._try_activate_fallback():
-                            retry_count = 0
-                            compression_attempts = 0
-                            primary_recovery_attempted = False
-                            continue
-                        if api_kwargs is not None:
-                            self._dump_api_request_debug(
-                                api_kwargs, reason="non_retryable_client_error", error=api_error,
-                            )
-                        self._emit_status(
-                            f"❌ Non-retryable error (HTTP {status_code}): "
-                            f"{self._summarize_api_error(api_error)}"
-                        )
-                        self._vprint(f"{self.log_prefix}❌ Non-retryable client error (HTTP {status_code}). Aborting.", force=True)
-                        self._vprint(f"{self.log_prefix}   🔌 Provider: {_provider}  Model: {_model}", force=True)
-                        self._vprint(f"{self.log_prefix}   🌐 Endpoint: {_base}", force=True)
-                        # Actionable guidance for common auth errors
-                        if classified.is_auth or classified.reason == FailoverReason.billing:
-                            if _provider == "openai-codex" and status_code == 401:
-                                self._vprint(f"{self.log_prefix}   💡 Codex OAuth token was rejected (HTTP 401). Your token may have been", force=True)
-                                self._vprint(f"{self.log_prefix}      refreshed by another client (Codex CLI, VS Code). To fix:", force=True)
-                                self._vprint(f"{self.log_prefix}      1. Run `codex` in your terminal to generate fresh tokens.", force=True)
-                                self._vprint(f"{self.log_prefix}      2. Then run `hermes auth` to re-authenticate.", force=True)
+                            # Compression created a new session — clear history
+                            # so _flush_messages_to_session_db writes compressed
+                            # messages to the new session, not skipping them.
+                            conversation_history = None
+    
+                            if len(messages) < original_len or new_ctx and new_ctx < old_ctx:
+                                if len(messages) < original_len:
+                                    self._emit_status(f"🗜️ Compressed {original_len} → {len(messages)} messages, retrying...")
+                                time.sleep(2)  # Brief pause between compression retries
+                                restart_with_compressed_messages = True
+                                break
                             else:
-                                self._vprint(f"{self.log_prefix}   💡 Your API key was rejected by the provider. Check:", force=True)
-                                self._vprint(f"{self.log_prefix}      • Is the key valid? Run: hermes setup", force=True)
-                                self._vprint(f"{self.log_prefix}      • Does your account have access to {_model}?", force=True)
-                                if base_url_host_matches(str(_base), "openrouter.ai"):
-                                    self._vprint(f"{self.log_prefix}      • Check credits: https://openrouter.ai/settings/credits", force=True)
-                        else:
-                            self._vprint(f"{self.log_prefix}   💡 This type of error won't be fixed by retrying.", force=True)
-                        logging.error(f"{self.log_prefix}Non-retryable client error: {api_error}")
-                        # Skip session persistence when the error is likely
-                        # context-overflow related (status 400 + large session).
-                        # Persisting the failed user message would make the
-                        # session even larger, causing the same failure on the
-                        # next attempt. (#1630)
-                        if status_code == 400 and (approx_tokens > 50000 or len(api_messages) > 80):
-                            self._vprint(
-                                f"{self.log_prefix}⚠️  Skipping session persistence "
-                                f"for large failed session to prevent growth loop.",
-                                force=True,
+                                # Can't compress further and already at minimum tier
+                                self._vprint(f"{self.log_prefix}❌ Context length exceeded and cannot compress further.", force=True)
+                                self._vprint(f"{self.log_prefix}   💡 The conversation has accumulated too much content. Try /new to start fresh, or /compress to manually trigger compression.", force=True)
+                                logging.error(f"{self.log_prefix}Context length exceeded: {approx_tokens:,} tokens. Cannot compress further.")
+                                self._persist_session(messages, conversation_history)
+                                return {
+                                    "messages": messages,
+                                    "completed": False,
+                                    "api_calls": api_call_count,
+                                    "error": f"Context length exceeded ({approx_tokens:,} tokens). Cannot compress further.",
+                                    "partial": True,
+                                    "failed": True,
+                                    "compression_exhausted": True,
+                                }
+    
+                        # Check for non-retryable client errors.  The classifier
+                        # already accounts for 413, 429, 529 (transient), context
+                        # overflow, and generic-400 heuristics.  Local validation
+                        # errors (ValueError, TypeError) are programming bugs.
+                        # Exclude UnicodeEncodeError — it's a ValueError subclass
+                        # but is handled separately by the surrogate sanitization
+                        # path above.  Exclude json.JSONDecodeError — also a
+                        # ValueError subclass, but it indicates a transient
+                        # provider/network failure (malformed response body,
+                        # truncated stream, routing layer corruption), not a
+                        # local programming bug, and should be retried (#14782).
+                        is_local_validation_error = (
+                            isinstance(api_error, (ValueError, TypeError))
+                            and not isinstance(
+                                api_error, (UnicodeEncodeError, json.JSONDecodeError)
                             )
-                        else:
-                            self._persist_session(messages, conversation_history)
-                        return {
-                            "final_response": None,
-                            "messages": messages,
-                            "api_calls": api_call_count,
-                            "completed": False,
-                            "failed": True,
-                            "error": str(api_error),
-                        }
-
-                    if retry_count >= max_retries:
-                        # Before falling back, try rebuilding the primary
-                        # client once for transient transport errors (stale
-                        # connection pool, TCP reset).  Only attempted once
-                        # per API call block.
-                        if not primary_recovery_attempted and self._try_recover_primary_transport(
-                            api_error, retry_count=retry_count, max_retries=max_retries,
-                        ):
-                            primary_recovery_attempted = True
-                            retry_count = 0
-                            continue
-                        # Try fallback before giving up entirely
-                        self._emit_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
-                        if self._try_activate_fallback():
-                            retry_count = 0
-                            compression_attempts = 0
-                            primary_recovery_attempted = False
-                            continue
-                        _final_summary = self._summarize_api_error(api_error)
-                        if is_rate_limited:
-                            self._emit_status(f"❌ Rate limited after {max_retries} retries — {_final_summary}")
-                        else:
-                            self._emit_status(f"❌ API failed after {max_retries} retries — {_final_summary}")
-                        self._vprint(f"{self.log_prefix}   💀 Final error: {_final_summary}", force=True)
-
-                        # Detect SSE stream-drop pattern (e.g. "Network
-                        # connection lost") and surface actionable guidance.
-                        # This typically happens when the model generates a
-                        # very large tool call (write_file with huge content)
-                        # and the proxy/CDN drops the stream mid-response.
-                        _is_stream_drop = (
-                            not getattr(api_error, "status_code", None)
-                            and any(p in error_msg for p in (
-                                "connection lost", "connection reset",
-                                "connection closed", "network connection",
-                                "network error", "terminated",
-                            ))
+                            # ssl.SSLError (and its subclass SSLCertVerificationError)
+                            # inherits from OSError *and* ValueError via Python MRO,
+                            # so the isinstance(ValueError) check above would
+                            # misclassify a TLS transport failure as a local
+                            # programming bug and abort without retrying.  Exclude
+                            # ssl.SSLError explicitly so the error classifier's
+                            # retryable=True mapping takes effect instead.
+                            and not isinstance(api_error, ssl.SSLError)
                         )
-                        if _is_stream_drop:
-                            self._vprint(
-                                f"{self.log_prefix}   💡 The provider's stream "
-                                f"connection keeps dropping. This often happens "
-                                f"when the model tries to write a very large "
-                                f"file in a single tool call.",
-                                force=True,
+                        is_client_error = (
+                            is_local_validation_error
+                            or (
+                                not classified.retryable
+                                and not classified.should_compress
+                                and classified.reason not in {
+                                    FailoverReason.rate_limit,
+                                    FailoverReason.billing,
+                                    FailoverReason.overloaded,
+                                    FailoverReason.context_overflow,
+                                    FailoverReason.payload_too_large,
+                                    FailoverReason.long_context_tier,
+                                    FailoverReason.thinking_signature,
+                                }
                             )
-                            self._vprint(
-                                f"{self.log_prefix}      Try asking the model "
-                                f"to use execute_code with Python's open() for "
-                                f"large files, or to write the file in smaller "
-                                f"sections.",
-                                force=True,
+                        ) and not is_context_length_error
+    
+                        if is_client_error:
+                            # Try fallback before aborting — a different provider
+                            # may not have the same issue (rate limit, auth, etc.)
+                            self._emit_status(f"⚠️ Non-retryable error (HTTP {status_code}) — trying fallback...")
+                            if self._try_activate_fallback():
+                                retry_count = 0
+                                compression_attempts = 0
+                                primary_recovery_attempted = False
+                                continue
+                            if api_kwargs is not None:
+                                self._dump_api_request_debug(
+                                    api_kwargs, reason="non_retryable_client_error", error=api_error,
+                                )
+                            self._emit_status(
+                                f"❌ Non-retryable error (HTTP {status_code}): "
+                                f"{self._summarize_api_error(api_error)}"
                             )
-
-                        logging.error(
-                            "%sAPI call failed after %s retries. %s | provider=%s model=%s msgs=%s tokens=~%s",
-                            self.log_prefix, max_retries, _final_summary,
-                            _provider, _model, len(api_messages), f"{approx_tokens:,}",
-                        )
-                        if api_kwargs is not None:
-                            self._dump_api_request_debug(
-                                api_kwargs, reason="max_retries_exhausted", error=api_error,
-                            )
-                        self._persist_session(messages, conversation_history)
-                        _final_response = f"API call failed after {max_retries} retries: {_final_summary}"
-                        if _is_stream_drop:
-                            _final_response += (
-                                "\n\nThe provider's stream connection keeps "
-                                "dropping — this often happens when generating "
-                                "very large tool call responses (e.g. write_file "
-                                "with long content). Try asking me to use "
-                                "execute_code with Python's open() for large "
-                                "files, or to write in smaller sections."
-                            )
-                        return {
-                            "final_response": _final_response,
-                            "messages": messages,
-                            "api_calls": api_call_count,
-                            "completed": False,
-                            "failed": True,
-                            "error": _final_summary,
-                        }
-
-                    # For rate limits, respect the Retry-After header if present
-                    _retry_after = None
-                    if is_rate_limited:
-                        _resp_headers = getattr(getattr(api_error, "response", None), "headers", None)
-                        if _resp_headers and hasattr(_resp_headers, "get"):
-                            _ra_raw = _resp_headers.get("retry-after") or _resp_headers.get("Retry-After")
-                            if _ra_raw:
-                                try:
-                                    _retry_after = min(float(_ra_raw), 120)  # Cap at 2 minutes
-                                except (TypeError, ValueError):
-                                    pass
-                    wait_time = _retry_after if _retry_after else jittered_backoff(retry_count, base_delay=2.0, max_delay=60.0)
-                    if is_rate_limited:
-                        self._emit_status(f"⏱️ Rate limited. Waiting {wait_time:.1f}s (attempt {retry_count + 1}/{max_retries})...")
-                    else:
-                        self._emit_status(f"⏳ Retrying in {wait_time:.1f}s (attempt {retry_count}/{max_retries})...")
-                    logger.warning(
-                        "Retrying API call in %ss (attempt %s/%s) %s error=%s",
-                        wait_time,
-                        retry_count,
-                        max_retries,
-                        self._client_log_context(),
-                        api_error,
-                    )
-                    # Sleep in small increments so we can respond to interrupts quickly
-                    # instead of blocking the entire wait_time in one sleep() call
-                    sleep_end = time.time() + wait_time
-                    _backoff_touch_counter = 0
-                    while time.time() < sleep_end:
-                        if self._interrupt_requested:
-                            self._vprint(f"{self.log_prefix}⚡ Interrupt detected during retry wait, aborting.", force=True)
-                            self._persist_session(messages, conversation_history)
-                            self.clear_interrupt()
+                            self._vprint(f"{self.log_prefix}❌ Non-retryable client error (HTTP {status_code}). Aborting.", force=True)
+                            self._vprint(f"{self.log_prefix}   🔌 Provider: {_provider}  Model: {_model}", force=True)
+                            self._vprint(f"{self.log_prefix}   🌐 Endpoint: {_base}", force=True)
+                            # Actionable guidance for common auth errors
+                            if classified.is_auth or classified.reason == FailoverReason.billing:
+                                if _provider == "openai-codex" and status_code == 401:
+                                    self._vprint(f"{self.log_prefix}   💡 Codex OAuth token was rejected (HTTP 401). Your token may have been", force=True)
+                                    self._vprint(f"{self.log_prefix}      refreshed by another client (Codex CLI, VS Code). To fix:", force=True)
+                                    self._vprint(f"{self.log_prefix}      1. Run `codex` in your terminal to generate fresh tokens.", force=True)
+                                    self._vprint(f"{self.log_prefix}      2. Then run `hermes auth` to re-authenticate.", force=True)
+                                else:
+                                    self._vprint(f"{self.log_prefix}   💡 Your API key was rejected by the provider. Check:", force=True)
+                                    self._vprint(f"{self.log_prefix}      • Is the key valid? Run: hermes setup", force=True)
+                                    self._vprint(f"{self.log_prefix}      • Does your account have access to {_model}?", force=True)
+                                    if base_url_host_matches(str(_base), "openrouter.ai"):
+                                        self._vprint(f"{self.log_prefix}      • Check credits: https://openrouter.ai/settings/credits", force=True)
+                            else:
+                                self._vprint(f"{self.log_prefix}   💡 This type of error won't be fixed by retrying.", force=True)
+                            logging.error(f"{self.log_prefix}Non-retryable client error: {api_error}")
+                            # Skip session persistence when the error is likely
+                            # context-overflow related (status 400 + large session).
+                            # Persisting the failed user message would make the
+                            # session even larger, causing the same failure on the
+                            # next attempt. (#1630)
+                            if status_code == 400 and (approx_tokens > 50000 or len(api_messages) > 80):
+                                self._vprint(
+                                    f"{self.log_prefix}⚠️  Skipping session persistence "
+                                    f"for large failed session to prevent growth loop.",
+                                    force=True,
+                                )
+                            else:
+                                self._persist_session(messages, conversation_history)
                             return {
-                                "final_response": f"Operation interrupted: retrying API call after error (retry {retry_count}/{max_retries}).",
+                                "final_response": None,
                                 "messages": messages,
                                 "api_calls": api_call_count,
                                 "completed": False,
-                                "interrupted": True,
+                                "failed": True,
+                                "error": str(api_error),
                             }
-                        time.sleep(0.2)  # Check interrupt every 200ms
-                        # Touch activity every ~30s so the gateway's inactivity
-                        # monitor knows we're alive during backoff waits.
-                        _backoff_touch_counter += 1
-                        if _backoff_touch_counter % 150 == 0:  # 150 × 0.2s = 30s
-                            self._touch_activity(
-                                f"error retry backoff ({retry_count}/{max_retries}), "
-                                f"{int(sleep_end - time.time())}s remaining"
+    
+                        if retry_count >= max_retries:
+                            # Before falling back, try rebuilding the primary
+                            # client once for transient transport errors (stale
+                            # connection pool, TCP reset).  Only attempted once
+                            # per API call block.
+                            if not primary_recovery_attempted and self._try_recover_primary_transport(
+                                api_error, retry_count=retry_count, max_retries=max_retries,
+                            ):
+                                primary_recovery_attempted = True
+                                retry_count = 0
+                                continue
+                            # Try fallback before giving up entirely
+                            self._emit_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
+                            if self._try_activate_fallback():
+                                retry_count = 0
+                                compression_attempts = 0
+                                primary_recovery_attempted = False
+                                continue
+                            _final_summary = self._summarize_api_error(api_error)
+                            if is_rate_limited:
+                                self._emit_status(f"❌ Rate limited after {max_retries} retries — {_final_summary}")
+                            else:
+                                self._emit_status(f"❌ API failed after {max_retries} retries — {_final_summary}")
+                            self._vprint(f"{self.log_prefix}   💀 Final error: {_final_summary}", force=True)
+    
+                            # Detect SSE stream-drop pattern (e.g. "Network
+                            # connection lost") and surface actionable guidance.
+                            # This typically happens when the model generates a
+                            # very large tool call (write_file with huge content)
+                            # and the proxy/CDN drops the stream mid-response.
+                            _is_stream_drop = (
+                                not getattr(api_error, "status_code", None)
+                                and any(p in error_msg for p in (
+                                    "connection lost", "connection reset",
+                                    "connection closed", "network connection",
+                                    "network error", "terminated",
+                                ))
                             )
-            
-            # If the API call was interrupted, skip response processing
-            if interrupted:
-                _turn_exit_reason = "interrupted_during_api_call"
-                break
-
-            if restart_with_compressed_messages:
-                api_call_count -= 1
-                self.iteration_budget.refund()
-                # Count compression restarts toward the retry limit to prevent
-                # infinite loops when compression reduces messages but not enough
-                # to fit the context window.
-                retry_count += 1
-                restart_with_compressed_messages = False
-                continue
-
-            if restart_with_length_continuation:
-                # Progressively boost the output token budget on each retry.
-                # Retry 1 → 2× base, retry 2 → 3× base, capped at 32 768.
-                # Applies to all providers via _ephemeral_max_output_tokens.
-                _boost_base = self.max_tokens if self.max_tokens else 4096
-                _boost = _boost_base * (length_continue_retries + 1)
-                self._ephemeral_max_output_tokens = min(_boost, 32768)
-                continue
-
-            # Guard: if all retries exhausted without a successful response
-            # (e.g. repeated context-length errors that exhausted retry_count),
-            # the `response` variable is still None. Break out cleanly.
-            if response is None:
-                _turn_exit_reason = "all_retries_exhausted_no_response"
-                print(f"{self.log_prefix}❌ All API retries exhausted with no successful response.")
-                self._persist_session(messages, conversation_history)
-                break
-
-            try:
-                _transport = self._get_transport()
-                _normalize_kwargs = {}
-                if self.api_mode == "anthropic_messages":
-                    _normalize_kwargs["strip_tool_prefix"] = self._is_anthropic_oauth
-                normalized = _transport.normalize_response(response, **_normalize_kwargs)
-                assistant_message = normalized
-                finish_reason = normalized.finish_reason
+                            if _is_stream_drop:
+                                self._vprint(
+                                    f"{self.log_prefix}   💡 The provider's stream "
+                                    f"connection keeps dropping. This often happens "
+                                    f"when the model tries to write a very large "
+                                    f"file in a single tool call.",
+                                    force=True,
+                                )
+                                self._vprint(
+                                    f"{self.log_prefix}      Try asking the model "
+                                    f"to use execute_code with Python's open() for "
+                                    f"large files, or to write the file in smaller "
+                                    f"sections.",
+                                    force=True,
+                                )
+    
+                            logging.error(
+                                "%sAPI call failed after %s retries. %s | provider=%s model=%s msgs=%s tokens=~%s",
+                                self.log_prefix, max_retries, _final_summary,
+                                _provider, _model, len(api_messages), f"{approx_tokens:,}",
+                            )
+                            if api_kwargs is not None:
+                                self._dump_api_request_debug(
+                                    api_kwargs, reason="max_retries_exhausted", error=api_error,
+                                )
+                            self._persist_session(messages, conversation_history)
+                            _final_response = f"API call failed after {max_retries} retries: {_final_summary}"
+                            if _is_stream_drop:
+                                _final_response += (
+                                    "\n\nThe provider's stream connection keeps "
+                                    "dropping — this often happens when generating "
+                                    "very large tool call responses (e.g. write_file "
+                                    "with long content). Try asking me to use "
+                                    "execute_code with Python's open() for large "
+                                    "files, or to write in smaller sections."
+                                )
+                            return {
+                                "final_response": _final_response,
+                                "messages": messages,
+                                "api_calls": api_call_count,
+                                "completed": False,
+                                "failed": True,
+                                "error": _final_summary,
+                            }
+    
+                        # For rate limits, respect the Retry-After header if present
+                        _retry_after = None
+                        if is_rate_limited:
+                            _resp_headers = getattr(getattr(api_error, "response", None), "headers", None)
+                            if _resp_headers and hasattr(_resp_headers, "get"):
+                                _ra_raw = _resp_headers.get("retry-after") or _resp_headers.get("Retry-After")
+                                if _ra_raw:
+                                    try:
+                                        _retry_after = min(float(_ra_raw), 120)  # Cap at 2 minutes
+                                    except (TypeError, ValueError):
+                                        pass
+                        wait_time = _retry_after if _retry_after else jittered_backoff(retry_count, base_delay=2.0, max_delay=60.0)
+                        if is_rate_limited:
+                            self._emit_status(f"⏱️ Rate limited. Waiting {wait_time:.1f}s (attempt {retry_count + 1}/{max_retries})...")
+                        else:
+                            self._emit_status(f"⏳ Retrying in {wait_time:.1f}s (attempt {retry_count}/{max_retries})...")
+                        logger.warning(
+                            "Retrying API call in %ss (attempt %s/%s) %s error=%s",
+                            wait_time,
+                            retry_count,
+                            max_retries,
+                            self._client_log_context(),
+                            api_error,
+                        )
+                        # Sleep in small increments so we can respond to interrupts quickly
+                        # instead of blocking the entire wait_time in one sleep() call
+                        sleep_end = time.time() + wait_time
+                        _backoff_touch_counter = 0
+                        while time.time() < sleep_end:
+                            if self._interrupt_requested:
+                                self._vprint(f"{self.log_prefix}⚡ Interrupt detected during retry wait, aborting.", force=True)
+                                self._persist_session(messages, conversation_history)
+                                self.clear_interrupt()
+                                return {
+                                    "final_response": f"Operation interrupted: retrying API call after error (retry {retry_count}/{max_retries}).",
+                                    "messages": messages,
+                                    "api_calls": api_call_count,
+                                    "completed": False,
+                                    "interrupted": True,
+                                }
+                            time.sleep(0.2)  # Check interrupt every 200ms
+                            # Touch activity every ~30s so the gateway's inactivity
+                            # monitor knows we're alive during backoff waits.
+                            _backoff_touch_counter += 1
+                            if _backoff_touch_counter % 150 == 0:  # 150 × 0.2s = 30s
+                                self._touch_activity(
+                                    f"error retry backoff ({retry_count}/{max_retries}), "
+                                    f"{int(sleep_end - time.time())}s remaining"
+                                )
                 
-                # Normalize content to string — some OpenAI-compatible servers
-                # (llama-server, etc.) return content as a dict or list instead
-                # of a plain string, which crashes downstream .strip() calls.
-                if assistant_message.content is not None and not isinstance(assistant_message.content, str):
-                    raw = assistant_message.content
-                    if isinstance(raw, dict):
-                        assistant_message.content = raw.get("text", "") or raw.get("content", "") or json.dumps(raw)
-                    elif isinstance(raw, list):
-                        # Multimodal content list — extract text parts
-                        parts = []
-                        for part in raw:
-                            if isinstance(part, str):
-                                parts.append(part)
-                            elif isinstance(part, dict) and part.get("type") == "text":
-                                parts.append(part.get("text", ""))
-                            elif isinstance(part, dict) and "text" in part:
-                                parts.append(str(part["text"]))
-                        assistant_message.content = "\n".join(parts)
-                    else:
-                        assistant_message.content = str(raw)
-
+                # If the API call was interrupted, skip response processing
+                if interrupted:
+                    _turn_exit_reason = "interrupted_during_api_call"
+                    break
+    
+                if restart_with_compressed_messages:
+                    api_call_count -= 1
+                    self.iteration_budget.refund()
+                    # Count compression restarts toward the retry limit to prevent
+                    # infinite loops when compression reduces messages but not enough
+                    # to fit the context window.
+                    retry_count += 1
+                    restart_with_compressed_messages = False
+                    continue
+    
+                if restart_with_length_continuation:
+                    # Progressively boost the output token budget on each retry.
+                    # Retry 1 → 2× base, retry 2 → 3× base, capped at 32 768.
+                    # Applies to all providers via _ephemeral_max_output_tokens.
+                    _boost_base = self.max_tokens if self.max_tokens else 4096
+                    _boost = _boost_base * (length_continue_retries + 1)
+                    self._ephemeral_max_output_tokens = min(_boost, 32768)
+                    continue
+    
+                # Guard: if all retries exhausted without a successful response
+                # (e.g. repeated context-length errors that exhausted retry_count),
+                # the `response` variable is still None. Break out cleanly.
+                if response is None:
+                    _turn_exit_reason = "all_retries_exhausted_no_response"
+                    print(f"{self.log_prefix}❌ All API retries exhausted with no successful response.")
+                    self._persist_session(messages, conversation_history)
+                    break
+    
                 try:
-                    from hermes_cli.plugins import invoke_hook as _invoke_hook
-                    _assistant_tool_calls = getattr(assistant_message, "tool_calls", None) or []
-                    _assistant_text = assistant_message.content or ""
-                    _invoke_hook(
-                        "post_api_request",
-                        task_id=effective_task_id,
-                        session_id=self.session_id or "",
-                        platform=self.platform or "",
-                        model=self.model,
-                        provider=self.provider,
-                        base_url=self.base_url,
-                        api_mode=self.api_mode,
-                        api_call_count=api_call_count,
-                        api_duration=api_duration,
-                        finish_reason=finish_reason,
-                        message_count=len(api_messages),
-                        response_model=getattr(response, "model", None),
-                        usage=self._usage_summary_for_api_request_hook(response),
-                        assistant_content_chars=len(_assistant_text),
-                        assistant_tool_call_count=len(_assistant_tool_calls),
-                    )
-                except Exception:
-                    pass
-
-                # Handle assistant response
-                if assistant_message.content and not self.quiet_mode:
-                    if self.verbose_logging:
-                        self._vprint(f"{self.log_prefix}🤖 Assistant: {assistant_message.content}")
-                    else:
-                        self._vprint(f"{self.log_prefix}🤖 Assistant: {assistant_message.content[:100]}{'...' if len(assistant_message.content) > 100 else ''}")
-
-                # Notify progress callback of model's thinking (used by subagent
-                # delegation to relay the child's reasoning to the parent display).
-                if (assistant_message.content and self.tool_progress_callback):
-                    _think_text = assistant_message.content.strip()
-                    # Strip reasoning XML tags that shouldn't leak to parent display
-                    _think_text = re.sub(
-                        r'</?(?:REASONING_SCRATCHPAD|think|reasoning)>', '', _think_text
-                    ).strip()
-                    # For subagents: relay first line to parent display (existing behaviour).
-                    # For all agents with a structured callback: emit reasoning.available event.
-                    first_line = _think_text.split('\n')[0][:80] if _think_text else ""
-                    if first_line and getattr(self, '_delegate_depth', 0) > 0:
-                        try:
-                            self.tool_progress_callback("_thinking", first_line)
-                        except Exception:
-                            pass
-                    elif _think_text:
-                        try:
-                            self.tool_progress_callback("reasoning.available", "_thinking", _think_text[:500], None)
-                        except Exception:
-                            pass
-                
-                # Check for incomplete <REASONING_SCRATCHPAD> (opened but never closed)
-                # This means the model ran out of output tokens mid-reasoning — retry up to 2 times
-                if has_incomplete_scratchpad(assistant_message.content or ""):
-                    self._incomplete_scratchpad_retries += 1
+                    _transport = self._get_transport()
+                    _normalize_kwargs = {}
+                    if self.api_mode == "anthropic_messages":
+                        _normalize_kwargs["strip_tool_prefix"] = self._is_anthropic_oauth
+                    normalized = _transport.normalize_response(response, **_normalize_kwargs)
+                    assistant_message = normalized
+                    finish_reason = normalized.finish_reason
                     
-                    self._vprint(f"{self.log_prefix}⚠️  Incomplete <REASONING_SCRATCHPAD> detected (opened but never closed)")
+                    # Normalize content to string — some OpenAI-compatible servers
+                    # (llama-server, etc.) return content as a dict or list instead
+                    # of a plain string, which crashes downstream .strip() calls.
+                    if assistant_message.content is not None and not isinstance(assistant_message.content, str):
+                        raw = assistant_message.content
+                        if isinstance(raw, dict):
+                            assistant_message.content = raw.get("text", "") or raw.get("content", "") or json.dumps(raw)
+                        elif isinstance(raw, list):
+                            # Multimodal content list — extract text parts
+                            parts = []
+                            for part in raw:
+                                if isinstance(part, str):
+                                    parts.append(part)
+                                elif isinstance(part, dict) and part.get("type") == "text":
+                                    parts.append(part.get("text", ""))
+                                elif isinstance(part, dict) and "text" in part:
+                                    parts.append(str(part["text"]))
+                            assistant_message.content = "\n".join(parts)
+                        else:
+                            assistant_message.content = str(raw)
+    
+                    try:
+                        from hermes_cli.plugins import invoke_hook as _invoke_hook
+                        _assistant_tool_calls = getattr(assistant_message, "tool_calls", None) or []
+                        _assistant_text = assistant_message.content or ""
+                        _invoke_hook(
+                            "post_api_request",
+                            task_id=effective_task_id,
+                            session_id=self.session_id or "",
+                            platform=self.platform or "",
+                            model=self.model,
+                            provider=self.provider,
+                            base_url=self.base_url,
+                            api_mode=self.api_mode,
+                            api_call_count=api_call_count,
+                            api_duration=api_duration,
+                            finish_reason=finish_reason,
+                            message_count=len(api_messages),
+                            response_model=getattr(response, "model", None),
+                            usage=self._usage_summary_for_api_request_hook(response),
+                            assistant_content_chars=len(_assistant_text),
+                            assistant_tool_call_count=len(_assistant_tool_calls),
+                        )
+                    except Exception:
+                        pass
+    
+                    # Handle assistant response
+                    if assistant_message.content and not self.quiet_mode:
+                        if self.verbose_logging:
+                            self._vprint(f"{self.log_prefix}🤖 Assistant: {assistant_message.content}")
+                        else:
+                            self._vprint(f"{self.log_prefix}🤖 Assistant: {assistant_message.content[:100]}{'...' if len(assistant_message.content) > 100 else ''}")
+    
+                    # Notify progress callback of model's thinking (used by subagent
+                    # delegation to relay the child's reasoning to the parent display).
+                    if (assistant_message.content and self.tool_progress_callback):
+                        _think_text = assistant_message.content.strip()
+                        # Strip reasoning XML tags that shouldn't leak to parent display
+                        _think_text = re.sub(
+                            r'</?(?:REASONING_SCRATCHPAD|think|reasoning)>', '', _think_text
+                        ).strip()
+                        # For subagents: relay first line to parent display (existing behaviour).
+                        # For all agents with a structured callback: emit reasoning.available event.
+                        first_line = _think_text.split('\n')[0][:80] if _think_text else ""
+                        if first_line and getattr(self, '_delegate_depth', 0) > 0:
+                            try:
+                                self.tool_progress_callback("_thinking", first_line)
+                            except Exception:
+                                pass
+                        elif _think_text:
+                            try:
+                                self.tool_progress_callback("reasoning.available", "_thinking", _think_text[:500], None)
+                            except Exception:
+                                pass
                     
-                    if self._incomplete_scratchpad_retries <= 2:
-                        self._vprint(f"{self.log_prefix}🔄 Retrying API call ({self._incomplete_scratchpad_retries}/2)...")
-                        # Don't add the broken message, just retry
-                        continue
-                    else:
-                        # Max retries - discard this turn and save as partial
-                        self._vprint(f"{self.log_prefix}❌ Max retries (2) for incomplete scratchpad. Saving as partial.", force=True)
-                        self._incomplete_scratchpad_retries = 0
+                    # Check for incomplete <REASONING_SCRATCHPAD> (opened but never closed)
+                    # This means the model ran out of output tokens mid-reasoning — retry up to 2 times
+                    if has_incomplete_scratchpad(assistant_message.content or ""):
+                        self._incomplete_scratchpad_retries += 1
                         
-                        rolled_back_messages = self._get_messages_up_to_last_assistant(messages)
-                        self._cleanup_task_resources(effective_task_id)
+                        self._vprint(f"{self.log_prefix}⚠️  Incomplete <REASONING_SCRATCHPAD> detected (opened but never closed)")
+                        
+                        if self._incomplete_scratchpad_retries <= 2:
+                            self._vprint(f"{self.log_prefix}🔄 Retrying API call ({self._incomplete_scratchpad_retries}/2)...")
+                            # Don't add the broken message, just retry
+                            continue
+                        else:
+                            # Max retries - discard this turn and save as partial
+                            self._vprint(f"{self.log_prefix}❌ Max retries (2) for incomplete scratchpad. Saving as partial.", force=True)
+                            self._incomplete_scratchpad_retries = 0
+                            
+                            rolled_back_messages = self._get_messages_up_to_last_assistant(messages)
+                            self._cleanup_task_resources(effective_task_id)
+                            self._persist_session(messages, conversation_history)
+                            
+                            return {
+                                "final_response": None,
+                                "messages": rolled_back_messages,
+                                "api_calls": api_call_count,
+                                "completed": False,
+                                "partial": True,
+                                "error": "Incomplete REASONING_SCRATCHPAD after 2 retries"
+                            }
+                    
+                    # Reset incomplete scratchpad counter on clean response
+                    self._incomplete_scratchpad_retries = 0
+    
+                    if self.api_mode == "codex_responses" and finish_reason == "incomplete":
+                        self._codex_incomplete_retries += 1
+    
+                        interim_msg = self._build_assistant_message(assistant_message, finish_reason)
+                        interim_has_content = bool((interim_msg.get("content") or "").strip())
+                        interim_has_reasoning = bool(interim_msg.get("reasoning", "").strip()) if isinstance(interim_msg.get("reasoning"), str) else False
+                        interim_has_codex_reasoning = bool(interim_msg.get("codex_reasoning_items"))
+                        interim_has_codex_message_items = bool(interim_msg.get("codex_message_items"))
+    
+                        if (
+                            interim_has_content
+                            or interim_has_reasoning
+                            or interim_has_codex_reasoning
+                            or interim_has_codex_message_items
+                        ):
+                            last_msg = messages[-1] if messages else None
+                            # Duplicate detection: two consecutive incomplete assistant
+                            # messages with identical content AND reasoning are collapsed.
+                            # For provider-state-only changes (encrypted reasoning
+                            # items or replayable message ids/phases/statuses differ
+                            # while visible content/reasoning are unchanged), compare
+                            # those opaque payloads too so we don't silently drop the
+                            # newer continuation state.
+                            last_codex_items = last_msg.get("codex_reasoning_items") if isinstance(last_msg, dict) else None
+                            interim_codex_items = interim_msg.get("codex_reasoning_items")
+                            last_codex_message_items = last_msg.get("codex_message_items") if isinstance(last_msg, dict) else None
+                            interim_codex_message_items = interim_msg.get("codex_message_items")
+                            duplicate_interim = (
+                                isinstance(last_msg, dict)
+                                and last_msg.get("role") == "assistant"
+                                and last_msg.get("finish_reason") == "incomplete"
+                                and (last_msg.get("content") or "") == (interim_msg.get("content") or "")
+                                and (last_msg.get("reasoning") or "") == (interim_msg.get("reasoning") or "")
+                                and last_codex_items == interim_codex_items
+                                and last_codex_message_items == interim_codex_message_items
+                            )
+                            if not duplicate_interim:
+                                messages.append(interim_msg)
+                                self._emit_interim_assistant_message(interim_msg)
+    
+                        if self._codex_incomplete_retries < 3:
+                            if not self.quiet_mode:
+                                self._vprint(f"{self.log_prefix}↻ Codex response incomplete; continuing turn ({self._codex_incomplete_retries}/3)")
+                            self._session_messages = messages
+                            self._save_session_log(messages)
+                            continue
+    
+                        self._codex_incomplete_retries = 0
                         self._persist_session(messages, conversation_history)
-                        
                         return {
                             "final_response": None,
-                            "messages": rolled_back_messages,
+                            "messages": messages,
                             "api_calls": api_call_count,
                             "completed": False,
                             "partial": True,
-                            "error": "Incomplete REASONING_SCRATCHPAD after 2 retries"
+                            "error": "Codex response remained incomplete after 3 continuation attempts",
                         }
-                
-                # Reset incomplete scratchpad counter on clean response
-                self._incomplete_scratchpad_retries = 0
-
-                if self.api_mode == "codex_responses" and finish_reason == "incomplete":
-                    self._codex_incomplete_retries += 1
-
-                    interim_msg = self._build_assistant_message(assistant_message, finish_reason)
-                    interim_has_content = bool((interim_msg.get("content") or "").strip())
-                    interim_has_reasoning = bool(interim_msg.get("reasoning", "").strip()) if isinstance(interim_msg.get("reasoning"), str) else False
-                    interim_has_codex_reasoning = bool(interim_msg.get("codex_reasoning_items"))
-                    interim_has_codex_message_items = bool(interim_msg.get("codex_message_items"))
-
-                    if (
-                        interim_has_content
-                        or interim_has_reasoning
-                        or interim_has_codex_reasoning
-                        or interim_has_codex_message_items
-                    ):
-                        last_msg = messages[-1] if messages else None
-                        # Duplicate detection: two consecutive incomplete assistant
-                        # messages with identical content AND reasoning are collapsed.
-                        # For provider-state-only changes (encrypted reasoning
-                        # items or replayable message ids/phases/statuses differ
-                        # while visible content/reasoning are unchanged), compare
-                        # those opaque payloads too so we don't silently drop the
-                        # newer continuation state.
-                        last_codex_items = last_msg.get("codex_reasoning_items") if isinstance(last_msg, dict) else None
-                        interim_codex_items = interim_msg.get("codex_reasoning_items")
-                        last_codex_message_items = last_msg.get("codex_message_items") if isinstance(last_msg, dict) else None
-                        interim_codex_message_items = interim_msg.get("codex_message_items")
-                        duplicate_interim = (
-                            isinstance(last_msg, dict)
-                            and last_msg.get("role") == "assistant"
-                            and last_msg.get("finish_reason") == "incomplete"
-                            and (last_msg.get("content") or "") == (interim_msg.get("content") or "")
-                            and (last_msg.get("reasoning") or "") == (interim_msg.get("reasoning") or "")
-                            and last_codex_items == interim_codex_items
-                            and last_codex_message_items == interim_codex_message_items
-                        )
-                        if not duplicate_interim:
-                            messages.append(interim_msg)
-                            self._emit_interim_assistant_message(interim_msg)
-
-                    if self._codex_incomplete_retries < 3:
+                    elif hasattr(self, "_codex_incomplete_retries"):
+                        self._codex_incomplete_retries = 0
+                    
+                    # Check for tool calls
+                    if assistant_message.tool_calls:
                         if not self.quiet_mode:
-                            self._vprint(f"{self.log_prefix}↻ Codex response incomplete; continuing turn ({self._codex_incomplete_retries}/3)")
-                        self._session_messages = messages
-                        self._save_session_log(messages)
-                        continue
-
-                    self._codex_incomplete_retries = 0
-                    self._persist_session(messages, conversation_history)
-                    return {
-                        "final_response": None,
-                        "messages": messages,
-                        "api_calls": api_call_count,
-                        "completed": False,
-                        "partial": True,
-                        "error": "Codex response remained incomplete after 3 continuation attempts",
-                    }
-                elif hasattr(self, "_codex_incomplete_retries"):
-                    self._codex_incomplete_retries = 0
-                
-                # Check for tool calls
-                if assistant_message.tool_calls:
-                    if not self.quiet_mode:
-                        self._vprint(f"{self.log_prefix}🔧 Processing {len(assistant_message.tool_calls)} tool call(s)...")
-                    
-                    if self.verbose_logging:
-                        for tc in assistant_message.tool_calls:
-                            logging.debug(f"Tool call: {tc.function.name} with args: {tc.function.arguments[:200]}...")
-                    
-                    # Validate tool call names - detect model hallucinations
-                    # Repair mismatched tool names before validating
-                    for tc in assistant_message.tool_calls:
-                        if tc.function.name not in self.valid_tool_names:
-                            repaired = self._repair_tool_call(tc.function.name)
-                            if repaired:
-                                print(f"{self.log_prefix}🔧 Auto-repaired tool name: '{tc.function.name}' -> '{repaired}'")
-                                tc.function.name = repaired
-                    invalid_tool_calls = [
-                        tc.function.name for tc in assistant_message.tool_calls
-                        if tc.function.name not in self.valid_tool_names
-                    ]
-                    if invalid_tool_calls:
-                        # Track retries for invalid tool calls
-                        self._invalid_tool_retries += 1
-
-                        # Return helpful error to model — model can self-correct next turn
-                        available = ", ".join(sorted(self.valid_tool_names))
-                        invalid_name = invalid_tool_calls[0]
-                        invalid_preview = invalid_name[:80] + "..." if len(invalid_name) > 80 else invalid_name
-                        self._vprint(f"{self.log_prefix}⚠️  Unknown tool '{invalid_preview}' — sending error to model for self-correction ({self._invalid_tool_retries}/3)")
-
-                        if self._invalid_tool_retries >= 3:
-                            self._vprint(f"{self.log_prefix}❌ Max retries (3) for invalid tool calls exceeded. Stopping as partial.", force=True)
-                            self._invalid_tool_retries = 0
-                            self._persist_session(messages, conversation_history)
-                            return {
-                                "final_response": None,
-                                "messages": messages,
-                                "api_calls": api_call_count,
-                                "completed": False,
-                                "partial": True,
-                                "error": f"Model generated invalid tool call: {invalid_preview}"
-                            }
-
-                        assistant_msg = self._build_assistant_message(assistant_message, finish_reason)
-                        messages.append(assistant_msg)
+                            self._vprint(f"{self.log_prefix}🔧 Processing {len(assistant_message.tool_calls)} tool call(s)...")
+                        
+                        if self.verbose_logging:
+                            for tc in assistant_message.tool_calls:
+                                logging.debug(f"Tool call: {tc.function.name} with args: {tc.function.arguments[:200]}...")
+                        
+                        # Validate tool call names - detect model hallucinations
+                        # Repair mismatched tool names before validating
                         for tc in assistant_message.tool_calls:
                             if tc.function.name not in self.valid_tool_names:
-                                content = f"Tool '{tc.function.name}' does not exist. Available tools: {available}"
-                            else:
-                                content = "Skipped: another tool call in this turn used an invalid name. Please retry this tool call."
-                            messages.append({
-                                "role": "tool",
-                                "name": tc.function.name,
-                                "tool_call_id": tc.id,
-                                "content": content,
-                            })
-                        continue
-                    # Reset retry counter on successful tool call validation
-                    self._invalid_tool_retries = 0
-                    
-                    # Validate tool call arguments are valid JSON
-                    # Handle empty strings as empty objects (common model quirk)
-                    invalid_json_args = []
-                    for tc in assistant_message.tool_calls:
-                        args = tc.function.arguments
-                        if isinstance(args, (dict, list)):
-                            tc.function.arguments = json.dumps(args)
-                            continue
-                        if args is not None and not isinstance(args, str):
-                            tc.function.arguments = str(args)
-                            args = tc.function.arguments
-                        # Treat empty/whitespace strings as empty object
-                        if not args or not args.strip():
-                            tc.function.arguments = "{}"
-                            continue
-                        try:
-                            json.loads(args)
-                        except json.JSONDecodeError as e:
-                            invalid_json_args.append((tc.function.name, str(e)))
-                    
-                    if invalid_json_args:
-                        # Check if the invalid JSON is due to truncation rather
-                        # than a model formatting mistake.  Routers sometimes
-                        # rewrite finish_reason from "length" to "tool_calls",
-                        # hiding the truncation from the length handler above.
-                        # Detect truncation: args that don't end with } or ]
-                        # (after stripping whitespace) are cut off mid-stream.
-                        _truncated = any(
-                            not (tc.function.arguments or "").rstrip().endswith(("}", "]"))
-                            for tc in assistant_message.tool_calls
-                            if tc.function.name in {n for n, _ in invalid_json_args}
-                        )
-                        if _truncated:
-                            self._vprint(
-                                f"{self.log_prefix}⚠️  Truncated tool call arguments detected "
-                                f"(finish_reason={finish_reason!r}) — refusing to execute.",
-                                force=True,
-                            )
-                            self._invalid_json_retries = 0
-                            self._cleanup_task_resources(effective_task_id)
-                            self._persist_session(messages, conversation_history)
-                            return {
-                                "final_response": None,
-                                "messages": messages,
-                                "api_calls": api_call_count,
-                                "completed": False,
-                                "partial": True,
-                                "error": "Response truncated due to output length limit",
-                            }
-
-                        # Track retries for invalid JSON arguments
-                        self._invalid_json_retries += 1
-
-                        tool_name, error_msg = invalid_json_args[0]
-                        self._vprint(f"{self.log_prefix}⚠️  Invalid JSON in tool call arguments for '{tool_name}': {error_msg}")
-
-                        if self._invalid_json_retries < 3:
-                            self._vprint(f"{self.log_prefix}🔄 Retrying API call ({self._invalid_json_retries}/3)...")
-                            # Don't add anything to messages, just retry the API call
-                            continue
-                        else:
-                            # Instead of returning partial, inject tool error results so the model can recover.
-                            # Using tool results (not user messages) preserves role alternation.
-                            self._vprint(f"{self.log_prefix}⚠️  Injecting recovery tool results for invalid JSON...")
-                            self._invalid_json_retries = 0  # Reset for next attempt
-                            
-                            # Append the assistant message with its (broken) tool_calls
-                            recovery_assistant = self._build_assistant_message(assistant_message, finish_reason)
-                            messages.append(recovery_assistant)
-                            
-                            # Respond with tool error results for each tool call
-                            invalid_names = {name for name, _ in invalid_json_args}
+                                repaired = self._repair_tool_call(tc.function.name)
+                                if repaired:
+                                    print(f"{self.log_prefix}🔧 Auto-repaired tool name: '{tc.function.name}' -> '{repaired}'")
+                                    tc.function.name = repaired
+                        invalid_tool_calls = [
+                            tc.function.name for tc in assistant_message.tool_calls
+                            if tc.function.name not in self.valid_tool_names
+                        ]
+                        if invalid_tool_calls:
+                            # Track retries for invalid tool calls
+                            self._invalid_tool_retries += 1
+    
+                            # Return helpful error to model — model can self-correct next turn
+                            available = ", ".join(sorted(self.valid_tool_names))
+                            invalid_name = invalid_tool_calls[0]
+                            invalid_preview = invalid_name[:80] + "..." if len(invalid_name) > 80 else invalid_name
+                            self._vprint(f"{self.log_prefix}⚠️  Unknown tool '{invalid_preview}' — sending error to model for self-correction ({self._invalid_tool_retries}/3)")
+    
+                            if self._invalid_tool_retries >= 3:
+                                self._vprint(f"{self.log_prefix}❌ Max retries (3) for invalid tool calls exceeded. Stopping as partial.", force=True)
+                                self._invalid_tool_retries = 0
+                                self._persist_session(messages, conversation_history)
+                                return {
+                                    "final_response": None,
+                                    "messages": messages,
+                                    "api_calls": api_call_count,
+                                    "completed": False,
+                                    "partial": True,
+                                    "error": f"Model generated invalid tool call: {invalid_preview}"
+                                }
+    
+                            assistant_msg = self._build_assistant_message(assistant_message, finish_reason)
+                            messages.append(assistant_msg)
                             for tc in assistant_message.tool_calls:
-                                if tc.function.name in invalid_names:
-                                    err = next(e for n, e in invalid_json_args if n == tc.function.name)
-                                    tool_result = (
-                                        f"Error: Invalid JSON arguments. {err}. "
-                                        f"For tools with no required parameters, use an empty object: {{}}. "
-                                        f"Please retry with valid JSON."
-                                    )
+                                if tc.function.name not in self.valid_tool_names:
+                                    content = f"Tool '{tc.function.name}' does not exist. Available tools: {available}"
                                 else:
-                                    tool_result = "Skipped: other tool call in this response had invalid JSON."
+                                    content = "Skipped: another tool call in this turn used an invalid name. Please retry this tool call."
                                 messages.append({
                                     "role": "tool",
                                     "name": tc.function.name,
                                     "tool_call_id": tc.id,
-                                    "content": tool_result,
+                                    "content": content,
                                 })
                             continue
-                    
-                    # Reset retry counter on successful JSON validation
-                    self._invalid_json_retries = 0
-
-                    # ── Post-call guardrails ──────────────────────────
-                    assistant_message.tool_calls = self._cap_delegate_task_calls(
-                        assistant_message.tool_calls
-                    )
-                    assistant_message.tool_calls = self._deduplicate_tool_calls(
-                        assistant_message.tool_calls
-                    )
-
-                    assistant_msg = self._build_assistant_message(assistant_message, finish_reason)
-                    
-                    # If this turn has both content AND tool_calls, capture the content
-                    # as a fallback final response. Common pattern: model delivers its
-                    # answer and calls memory/skill tools as a side-effect in the same
-                    # turn. If the follow-up turn after tools is empty, we use this.
-                    turn_content = assistant_message.content or ""
-                    if turn_content and self._has_content_after_think_block(turn_content):
-                        self._last_content_with_tools = turn_content
-                        # Only mute subsequent output when EVERY tool call in
-                        # this turn is post-response housekeeping (memory, todo,
-                        # skill_manage, etc.).  If any substantive tool is present
-                        # (search_files, read_file, write_file, terminal, ...),
-                        # keep output visible so the user sees progress.
-                        _HOUSEKEEPING_TOOLS = frozenset({
-                            "memory", "todo", "skill_manage", "session_search",
-                        })
-                        _all_housekeeping = all(
-                            tc.function.name in _HOUSEKEEPING_TOOLS
-                            for tc in assistant_message.tool_calls
-                        )
-                        self._last_content_tools_all_housekeeping = _all_housekeeping
-                        if _all_housekeeping and self._has_stream_consumers():
-                            self._mute_post_response = True
-                        elif self._should_emit_quiet_tool_messages():
-                            clean = self._strip_think_blocks(turn_content).strip()
-                            if clean:
-                                self._vprint(f"  ┊ 💬 {clean}")
-                    
-                    # Pop thinking-only prefill message(s) before appending
-                    # (tool-call path — same rationale as the final-response path).
-                    _had_prefill = False
-                    while (
-                        messages
-                        and isinstance(messages[-1], dict)
-                        and messages[-1].get("_thinking_prefill")
-                    ):
-                        messages.pop()
-                        _had_prefill = True
-
-                    # Reset prefill counter when tool calls follow a prefill
-                    # recovery.  Without this, the counter accumulates across
-                    # the whole conversation — a model that intermittently
-                    # empties (empty → prefill → tools → empty → prefill →
-                    # tools) burns both prefill attempts and the third empty
-                    # gets zero recovery.  Resetting here treats each tool-
-                    # call success as a fresh start.
-                    if _had_prefill:
-                        self._thinking_prefill_retries = 0
-                        self._empty_content_retries = 0
-                    # Successful tool execution — reset the post-tool nudge
-                    # flag so it can fire again if the model goes empty on
-                    # a LATER tool round.
-                    self._post_tool_empty_retried = False
-
-                    messages.append(assistant_msg)
-                    self._emit_interim_assistant_message(assistant_msg)
-
-                    # Close any open streaming display (response box, reasoning
-                    # box) before tool execution begins.  Intermediate turns may
-                    # have streamed early content that opened the response box;
-                    # flushing here prevents it from wrapping tool feed lines.
-                    # Only signal the display callback — TTS (_stream_callback)
-                    # should NOT receive None (it uses None as end-of-stream).
-                    if self.stream_delta_callback:
-                        try:
-                            self.stream_delta_callback(None)
-                        except Exception:
-                            pass
-
-                    self._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
-
-                    if self._tool_guardrail_halt_decision is not None:
-                        decision = self._tool_guardrail_halt_decision
-                        _turn_exit_reason = "guardrail_halt"
-                        final_response = self._toolguard_controlled_halt_response(decision)
-                        self._emit_status(
-                            f"⚠️ Tool guardrail halted {decision.tool_name}: {decision.code}"
-                        )
-                        messages.append({"role": "assistant", "content": final_response})
-                        break
-
-                    # Reset per-turn retry counters after successful tool
-                    # execution so a single truncation doesn't poison the
-                    # entire conversation.
-                    truncated_tool_call_retries = 0
-
-                    # Signal that a paragraph break is needed before the next
-                    # streamed text.  We don't emit it immediately because
-                    # multiple consecutive tool iterations would stack up
-                    # redundant blank lines.  Instead, _fire_stream_delta()
-                    # will prepend a single "\n\n" the next time real text
-                    # arrives.
-                    self._stream_needs_break = True
-
-                    # Refund the iteration if the ONLY tool(s) called were
-                    # execute_code (programmatic tool calling).  These are
-                    # cheap RPC-style calls that shouldn't eat the budget.
-                    _tc_names = {tc.function.name for tc in assistant_message.tool_calls}
-                    if _tc_names == {"execute_code"}:
-                        self.iteration_budget.refund()
-                    
-                    # Use real token counts from the API response to decide
-                    # compression.  prompt_tokens + completion_tokens is the
-                    # actual context size the provider reported plus the
-                    # assistant turn — a tight lower bound for the next prompt.
-                    # Tool results appended above aren't counted yet, but the
-                    # threshold (default 50%) leaves ample headroom; if tool
-                    # results push past it, the next API call will report the
-                    # real total and trigger compression then.
-                    #
-                    # If last_prompt_tokens is 0 (stale after API disconnect
-                    # or provider returned no usage data), fall back to rough
-                    # estimate to avoid missing compression.  Without this,
-                    # a session can grow unbounded after disconnects because
-                    # should_compress(0) never fires.  (#2153)
-                    _compressor = self.context_compressor
-                    if _compressor.last_prompt_tokens > 0:
-                        # Only use prompt_tokens — completion/reasoning
-                        # tokens don't consume context window space.
-                        # Thinking models (GLM-5.1, QwQ, DeepSeek R1)
-                        # inflate completion_tokens with reasoning,
-                        # causing premature compression.  (#12026)
-                        _real_tokens = _compressor.last_prompt_tokens
-                    else:
-                        # Include tool schemas — with 50+ tools enabled
-                        # these add 20-30K tokens the messages-only
-                        # estimate misses, which can skip compression
-                        # past the configured threshold (#14695).
-                        _real_tokens = estimate_request_tokens_rough(
-                            messages, tools=self.tools or None
-                        )
-
-                    if self.compression_enabled and _compressor.should_compress(_real_tokens):
-                        self._safe_print("  ⟳ compacting context…")
-                        messages, active_system_prompt = self._compress_context(
-                            messages, system_message,
-                            approx_tokens=self.context_compressor.last_prompt_tokens,
-                            task_id=effective_task_id,
-                        )
-                        # Compression created a new session — clear history so
-                        # _flush_messages_to_session_db writes compressed messages
-                        # to the new session (see preflight compression comment).
-                        conversation_history = None
-                    
-                    # Save session log incrementally (so progress is visible even if interrupted)
-                    self._session_messages = messages
-                    self._save_session_log(messages)
-                    
-                    # Continue loop for next response
-                    continue
-                
-                else:
-                    # No tool calls - this is the final response
-                    final_response = assistant_message.content or ""
-                    
-                    # Fix: unmute output when entering the no-tool-call branch
-                    # so the user can see empty-response warnings and recovery
-                    # status messages.  _mute_post_response was set during a
-                    # prior housekeeping tool turn and should not silence the
-                    # final response path.
-                    self._mute_post_response = False
-                    
-                    # Check if response only has think block with no actual content after it
-                    if not self._has_content_after_think_block(final_response):
-                        # ── Partial stream recovery ─────────────────────
-                        # If content was already streamed to the user before
-                        # the connection died, use it as the final response
-                        # instead of falling through to prior-turn fallback
-                        # or wasting API calls on retries.
-                        _partial_streamed = (
-                            getattr(self, "_current_streamed_assistant_text", "") or ""
-                        )
-                        if self._has_content_after_think_block(_partial_streamed):
-                            _turn_exit_reason = "partial_stream_recovery"
-                            _recovered = self._strip_think_blocks(_partial_streamed).strip()
-                            logger.info(
-                                "Partial stream content delivered (%d chars) "
-                                "— using as final response",
-                                len(_recovered),
+                        # Reset retry counter on successful tool call validation
+                        self._invalid_tool_retries = 0
+                        
+                        # Validate tool call arguments are valid JSON
+                        # Handle empty strings as empty objects (common model quirk)
+                        invalid_json_args = []
+                        for tc in assistant_message.tool_calls:
+                            args = tc.function.arguments
+                            if isinstance(args, (dict, list)):
+                                tc.function.arguments = json.dumps(args)
+                                continue
+                            if args is not None and not isinstance(args, str):
+                                tc.function.arguments = str(args)
+                                args = tc.function.arguments
+                            # Treat empty/whitespace strings as empty object
+                            if not args or not args.strip():
+                                tc.function.arguments = "{}"
+                                continue
+                            try:
+                                json.loads(args)
+                            except json.JSONDecodeError as e:
+                                invalid_json_args.append((tc.function.name, str(e)))
+                        
+                        if invalid_json_args:
+                            # Check if the invalid JSON is due to truncation rather
+                            # than a model formatting mistake.  Routers sometimes
+                            # rewrite finish_reason from "length" to "tool_calls",
+                            # hiding the truncation from the length handler above.
+                            # Detect truncation: args that don't end with } or ]
+                            # (after stripping whitespace) are cut off mid-stream.
+                            _truncated = any(
+                                not (tc.function.arguments or "").rstrip().endswith(("}", "]"))
+                                for tc in assistant_message.tool_calls
+                                if tc.function.name in {n for n, _ in invalid_json_args}
                             )
-                            self._emit_status(
-                                "↻ Stream interrupted — using delivered content "
-                                "as final response"
-                            )
-                            final_response = _recovered
-                            self._response_was_previewed = True
-                            break
-
-                        # If the previous turn already delivered real content alongside
-                        # HOUSEKEEPING tool calls (e.g. "You're welcome!" + memory save),
-                        # the model has nothing more to say. Use the earlier content
-                        # immediately instead of wasting API calls on retries.
-                        # NOTE: Only use this shortcut when ALL tools in that turn were
-                        # housekeeping (memory, todo, etc.).  When substantive tools
-                        # were called (terminal, search_files, etc.), the content was
-                        # likely mid-task narration ("I'll scan the directory...") and
-                        # the empty follow-up means the model choked — let the
-                        # post-tool nudge below handle that instead of exiting early.
-                        fallback = getattr(self, '_last_content_with_tools', None)
-                        if fallback and getattr(self, '_last_content_tools_all_housekeeping', False):
-                            _turn_exit_reason = "fallback_prior_turn_content"
-                            logger.info("Empty follow-up after tool calls — using prior turn content as final response")
-                            self._emit_status("↻ Empty response after tool calls — using earlier content as final answer")
-                            self._last_content_with_tools = None
-                            self._last_content_tools_all_housekeeping = False
-                            self._empty_content_retries = 0
-                            # Do NOT modify the assistant message content — the
-                            # old code injected "Calling the X tools..." which
-                            # poisoned the conversation history.  Just use the
-                            # fallback text as the final response and break.
-                            final_response = self._strip_think_blocks(fallback).strip()
-                            self._response_was_previewed = True
-                            break
-
-                        # ── Post-tool-call empty response nudge ───────────
-                        # The model returned empty after executing tool calls.
-                        # This covers two cases:
-                        #  (a) No prior-turn content at all — model went silent
-                        #  (b) Prior turn had content + SUBSTANTIVE tools (the
-                        #      fallback above was skipped because the content
-                        #      was mid-task narration, not a final answer)
-                        # Instead of giving up, nudge the model to continue by
-                        # appending a user-level hint.  This is the #9400 case:
-                        # weaker models (mimo-v2-pro, GLM-5, etc.) sometimes
-                        # return empty after tool results instead of continuing
-                        # to the next step.  One retry with a nudge usually
-                        # fixes it.
-                        _prior_was_tool = any(
-                            m.get("role") == "tool"
-                            for m in messages[-5:]  # check recent messages
+                            if _truncated:
+                                self._vprint(
+                                    f"{self.log_prefix}⚠️  Truncated tool call arguments detected "
+                                    f"(finish_reason={finish_reason!r}) — refusing to execute.",
+                                    force=True,
+                                )
+                                self._invalid_json_retries = 0
+                                self._cleanup_task_resources(effective_task_id)
+                                self._persist_session(messages, conversation_history)
+                                return {
+                                    "final_response": None,
+                                    "messages": messages,
+                                    "api_calls": api_call_count,
+                                    "completed": False,
+                                    "partial": True,
+                                    "error": "Response truncated due to output length limit",
+                                }
+    
+                            # Track retries for invalid JSON arguments
+                            self._invalid_json_retries += 1
+    
+                            tool_name, error_msg = invalid_json_args[0]
+                            self._vprint(f"{self.log_prefix}⚠️  Invalid JSON in tool call arguments for '{tool_name}': {error_msg}")
+    
+                            if self._invalid_json_retries < 3:
+                                self._vprint(f"{self.log_prefix}🔄 Retrying API call ({self._invalid_json_retries}/3)...")
+                                # Don't add anything to messages, just retry the API call
+                                continue
+                            else:
+                                # Instead of returning partial, inject tool error results so the model can recover.
+                                # Using tool results (not user messages) preserves role alternation.
+                                self._vprint(f"{self.log_prefix}⚠️  Injecting recovery tool results for invalid JSON...")
+                                self._invalid_json_retries = 0  # Reset for next attempt
+                                
+                                # Append the assistant message with its (broken) tool_calls
+                                recovery_assistant = self._build_assistant_message(assistant_message, finish_reason)
+                                messages.append(recovery_assistant)
+                                
+                                # Respond with tool error results for each tool call
+                                invalid_names = {name for name, _ in invalid_json_args}
+                                for tc in assistant_message.tool_calls:
+                                    if tc.function.name in invalid_names:
+                                        err = next(e for n, e in invalid_json_args if n == tc.function.name)
+                                        tool_result = (
+                                            f"Error: Invalid JSON arguments. {err}. "
+                                            f"For tools with no required parameters, use an empty object: {{}}. "
+                                            f"Please retry with valid JSON."
+                                        )
+                                    else:
+                                        tool_result = "Skipped: other tool call in this response had invalid JSON."
+                                    messages.append({
+                                        "role": "tool",
+                                        "name": tc.function.name,
+                                        "tool_call_id": tc.id,
+                                        "content": tool_result,
+                                    })
+                                continue
+                        
+                        # Reset retry counter on successful JSON validation
+                        self._invalid_json_retries = 0
+    
+                        # ── Post-call guardrails ──────────────────────────
+                        assistant_message.tool_calls = self._cap_delegate_task_calls(
+                            assistant_message.tool_calls
                         )
-                        # Detect Qwen3/Ollama-style in-content thinking blocks.
-                        # Ollama puts <think> in the content field (not in
-                        # reasoning_content), so _has_structured below would
-                        # miss it.  We check here so thinking-only responses
-                        # after tool calls route to prefill instead of nudge.
-                        _has_inline_thinking = bool(
-                            re.search(
-                                r'<think>|<thinking>|<reasoning>',
-                                final_response or "",
-                                re.IGNORECASE,
-                            )
+                        assistant_message.tool_calls = self._deduplicate_tool_calls(
+                            assistant_message.tool_calls
                         )
-                        if (
-                            _prior_was_tool
-                            and not getattr(self, "_post_tool_empty_retried", False)
-                            and not _has_inline_thinking  # thinking model still working — let prefill handle
+    
+                        assistant_msg = self._build_assistant_message(assistant_message, finish_reason)
+                        
+                        # If this turn has both content AND tool_calls, capture the content
+                        # as a fallback final response. Common pattern: model delivers its
+                        # answer and calls memory/skill tools as a side-effect in the same
+                        # turn. If the follow-up turn after tools is empty, we use this.
+                        turn_content = assistant_message.content or ""
+                        if turn_content and self._has_content_after_think_block(turn_content):
+                            self._last_content_with_tools = turn_content
+                            # Only mute subsequent output when EVERY tool call in
+                            # this turn is post-response housekeeping (memory, todo,
+                            # skill_manage, etc.).  If any substantive tool is present
+                            # (search_files, read_file, write_file, terminal, ...),
+                            # keep output visible so the user sees progress.
+                            _HOUSEKEEPING_TOOLS = frozenset({
+                                "memory", "todo", "skill_manage", "session_search",
+                            })
+                            _all_housekeeping = all(
+                                tc.function.name in _HOUSEKEEPING_TOOLS
+                                for tc in assistant_message.tool_calls
+                            )
+                            self._last_content_tools_all_housekeeping = _all_housekeeping
+                            if _all_housekeeping and self._has_stream_consumers():
+                                self._mute_post_response = True
+                            elif self._should_emit_quiet_tool_messages():
+                                clean = self._strip_think_blocks(turn_content).strip()
+                                if clean:
+                                    self._vprint(f"  ┊ 💬 {clean}")
+                        
+                        # Pop thinking-only prefill message(s) before appending
+                        # (tool-call path — same rationale as the final-response path).
+                        _had_prefill = False
+                        while (
+                            messages
+                            and isinstance(messages[-1], dict)
+                            and messages[-1].get("_thinking_prefill")
                         ):
-                            self._post_tool_empty_retried = True
-                            # Clear stale narration so it doesn't resurface
-                            # on a later empty response after the nudge.
-                            self._last_content_with_tools = None
-                            self._last_content_tools_all_housekeeping = False
-                            logger.info(
-                                "Empty response after tool calls — nudging model "
-                                "to continue processing"
-                            )
+                            messages.pop()
+                            _had_prefill = True
+    
+                        # Reset prefill counter when tool calls follow a prefill
+                        # recovery.  Without this, the counter accumulates across
+                        # the whole conversation — a model that intermittently
+                        # empties (empty → prefill → tools → empty → prefill →
+                        # tools) burns both prefill attempts and the third empty
+                        # gets zero recovery.  Resetting here treats each tool-
+                        # call success as a fresh start.
+                        if _had_prefill:
+                            self._thinking_prefill_retries = 0
+                            self._empty_content_retries = 0
+                        # Successful tool execution — reset the post-tool nudge
+                        # flag so it can fire again if the model goes empty on
+                        # a LATER tool round.
+                        self._post_tool_empty_retried = False
+    
+                        messages.append(assistant_msg)
+                        self._emit_interim_assistant_message(assistant_msg)
+    
+                        # Close any open streaming display (response box, reasoning
+                        # box) before tool execution begins.  Intermediate turns may
+                        # have streamed early content that opened the response box;
+                        # flushing here prevents it from wrapping tool feed lines.
+                        # Only signal the display callback — TTS (_stream_callback)
+                        # should NOT receive None (it uses None as end-of-stream).
+                        if self.stream_delta_callback:
+                            try:
+                                self.stream_delta_callback(None)
+                            except Exception:
+                                pass
+    
+                        self._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+    
+                        if self._tool_guardrail_halt_decision is not None:
+                            decision = self._tool_guardrail_halt_decision
+                            _turn_exit_reason = "guardrail_halt"
+                            final_response = self._toolguard_controlled_halt_response(decision)
                             self._emit_status(
-                                "⚠️ Model returned empty after tool calls — "
-                                "nudging to continue"
+                                f"⚠️ Tool guardrail halted {decision.tool_name}: {decision.code}"
                             )
-                            # Append the empty assistant message first so the
-                            # message sequence stays valid:
-                            #   tool(result) → assistant("(empty)") → user(nudge)
-                            # Without this, we'd have tool → user which most
-                            # APIs reject as an invalid sequence.
-                            _nudge_msg = self._build_assistant_message(assistant_message, finish_reason)
-                            _nudge_msg["content"] = "(empty)"
-                            _nudge_msg["_empty_recovery_synthetic"] = True
-                            messages.append(_nudge_msg)
-                            messages.append({
+                            messages.append({"role": "assistant", "content": final_response})
+                            break
+    
+                        # Reset per-turn retry counters after successful tool
+                        # execution so a single truncation doesn't poison the
+                        # entire conversation.
+                        truncated_tool_call_retries = 0
+    
+                        # Signal that a paragraph break is needed before the next
+                        # streamed text.  We don't emit it immediately because
+                        # multiple consecutive tool iterations would stack up
+                        # redundant blank lines.  Instead, _fire_stream_delta()
+                        # will prepend a single "\n\n" the next time real text
+                        # arrives.
+                        self._stream_needs_break = True
+    
+                        # Refund the iteration if the ONLY tool(s) called were
+                        # execute_code (programmatic tool calling).  These are
+                        # cheap RPC-style calls that shouldn't eat the budget.
+                        _tc_names = {tc.function.name for tc in assistant_message.tool_calls}
+                        if _tc_names == {"execute_code"}:
+                            self.iteration_budget.refund()
+                        
+                        # Use real token counts from the API response to decide
+                        # compression.  prompt_tokens + completion_tokens is the
+                        # actual context size the provider reported plus the
+                        # assistant turn — a tight lower bound for the next prompt.
+                        # Tool results appended above aren't counted yet, but the
+                        # threshold (default 50%) leaves ample headroom; if tool
+                        # results push past it, the next API call will report the
+                        # real total and trigger compression then.
+                        #
+                        # If last_prompt_tokens is 0 (stale after API disconnect
+                        # or provider returned no usage data), fall back to rough
+                        # estimate to avoid missing compression.  Without this,
+                        # a session can grow unbounded after disconnects because
+                        # should_compress(0) never fires.  (#2153)
+                        _compressor = self.context_compressor
+                        if _compressor.last_prompt_tokens > 0:
+                            # Only use prompt_tokens — completion/reasoning
+                            # tokens don't consume context window space.
+                            # Thinking models (GLM-5.1, QwQ, DeepSeek R1)
+                            # inflate completion_tokens with reasoning,
+                            # causing premature compression.  (#12026)
+                            _real_tokens = _compressor.last_prompt_tokens
+                        else:
+                            # Include tool schemas — with 50+ tools enabled
+                            # these add 20-30K tokens the messages-only
+                            # estimate misses, which can skip compression
+                            # past the configured threshold (#14695).
+                            _real_tokens = estimate_request_tokens_rough(
+                                messages, tools=self.tools or None
+                            )
+    
+                        if self.compression_enabled and _compressor.should_compress(_real_tokens):
+                            self._safe_print("  ⟳ compacting context…")
+                            messages, active_system_prompt = self._compress_context(
+                                messages, system_message,
+                                approx_tokens=self.context_compressor.last_prompt_tokens,
+                                task_id=effective_task_id,
+                            )
+                            # Compression created a new session — clear history so
+                            # _flush_messages_to_session_db writes compressed messages
+                            # to the new session (see preflight compression comment).
+                            conversation_history = None
+                        
+                        # Save session log incrementally (so progress is visible even if interrupted)
+                        self._session_messages = messages
+                        self._save_session_log(messages)
+                        
+                        # Continue loop for next response
+                        continue
+                    
+                    else:
+                        # No tool calls - this is the final response
+                        final_response = assistant_message.content or ""
+                        
+                        # Fix: unmute output when entering the no-tool-call branch
+                        # so the user can see empty-response warnings and recovery
+                        # status messages.  _mute_post_response was set during a
+                        # prior housekeeping tool turn and should not silence the
+                        # final response path.
+                        self._mute_post_response = False
+                        
+                        # Check if response only has think block with no actual content after it
+                        if not self._has_content_after_think_block(final_response):
+                            # ── Partial stream recovery ─────────────────────
+                            # If content was already streamed to the user before
+                            # the connection died, use it as the final response
+                            # instead of falling through to prior-turn fallback
+                            # or wasting API calls on retries.
+                            _partial_streamed = (
+                                getattr(self, "_current_streamed_assistant_text", "") or ""
+                            )
+                            if self._has_content_after_think_block(_partial_streamed):
+                                _turn_exit_reason = "partial_stream_recovery"
+                                _recovered = self._strip_think_blocks(_partial_streamed).strip()
+                                logger.info(
+                                    "Partial stream content delivered (%d chars) "
+                                    "— using as final response",
+                                    len(_recovered),
+                                )
+                                self._emit_status(
+                                    "↻ Stream interrupted — using delivered content "
+                                    "as final response"
+                                )
+                                final_response = _recovered
+                                self._response_was_previewed = True
+                                break
+    
+                            # If the previous turn already delivered real content alongside
+                            # HOUSEKEEPING tool calls (e.g. "You're welcome!" + memory save),
+                            # the model has nothing more to say. Use the earlier content
+                            # immediately instead of wasting API calls on retries.
+                            # NOTE: Only use this shortcut when ALL tools in that turn were
+                            # housekeeping (memory, todo, etc.).  When substantive tools
+                            # were called (terminal, search_files, etc.), the content was
+                            # likely mid-task narration ("I'll scan the directory...") and
+                            # the empty follow-up means the model choked — let the
+                            # post-tool nudge below handle that instead of exiting early.
+                            fallback = getattr(self, '_last_content_with_tools', None)
+                            if fallback and getattr(self, '_last_content_tools_all_housekeeping', False):
+                                _turn_exit_reason = "fallback_prior_turn_content"
+                                logger.info("Empty follow-up after tool calls — using prior turn content as final response")
+                                self._emit_status("↻ Empty response after tool calls — using earlier content as final answer")
+                                self._last_content_with_tools = None
+                                self._last_content_tools_all_housekeeping = False
+                                self._empty_content_retries = 0
+                                # Do NOT modify the assistant message content — the
+                                # old code injected "Calling the X tools..." which
+                                # poisoned the conversation history.  Just use the
+                                # fallback text as the final response and break.
+                                final_response = self._strip_think_blocks(fallback).strip()
+                                self._response_was_previewed = True
+                                break
+    
+                            # ── Post-tool-call empty response nudge ───────────
+                            # The model returned empty after executing tool calls.
+                            # This covers two cases:
+                            #  (a) No prior-turn content at all — model went silent
+                            #  (b) Prior turn had content + SUBSTANTIVE tools (the
+                            #      fallback above was skipped because the content
+                            #      was mid-task narration, not a final answer)
+                            # Instead of giving up, nudge the model to continue by
+                            # appending a user-level hint.  This is the #9400 case:
+                            # weaker models (mimo-v2-pro, GLM-5, etc.) sometimes
+                            # return empty after tool results instead of continuing
+                            # to the next step.  One retry with a nudge usually
+                            # fixes it.
+                            _prior_was_tool = any(
+                                m.get("role") == "tool"
+                                for m in messages[-5:]  # check recent messages
+                            )
+                            # Detect Qwen3/Ollama-style in-content thinking blocks.
+                            # Ollama puts <think> in the content field (not in
+                            # reasoning_content), so _has_structured below would
+                            # miss it.  We check here so thinking-only responses
+                            # after tool calls route to prefill instead of nudge.
+                            _has_inline_thinking = bool(
+                                re.search(
+                                    r'<think>|<thinking>|<reasoning>',
+                                    final_response or "",
+                                    re.IGNORECASE,
+                                )
+                            )
+                            if (
+                                _prior_was_tool
+                                and not getattr(self, "_post_tool_empty_retried", False)
+                                and not _has_inline_thinking  # thinking model still working — let prefill handle
+                            ):
+                                self._post_tool_empty_retried = True
+                                # Clear stale narration so it doesn't resurface
+                                # on a later empty response after the nudge.
+                                self._last_content_with_tools = None
+                                self._last_content_tools_all_housekeeping = False
+                                logger.info(
+                                    "Empty response after tool calls — nudging model "
+                                    "to continue processing"
+                                )
+                                self._emit_status(
+                                    "⚠️ Model returned empty after tool calls — "
+                                    "nudging to continue"
+                                )
+                                # Append the empty assistant message first so the
+                                # message sequence stays valid:
+                                #   tool(result) → assistant("(empty)") → user(nudge)
+                                # Without this, we'd have tool → user which most
+                                # APIs reject as an invalid sequence.
+                                _nudge_msg = self._build_assistant_message(assistant_message, finish_reason)
+                                _nudge_msg["content"] = "(empty)"
+                                _nudge_msg["_empty_recovery_synthetic"] = True
+                                messages.append(_nudge_msg)
+                                messages.append({
+                                    "role": "user",
+                                    "content": (
+                                        "You just executed tool calls but returned an "
+                                        "empty response. Please process the tool "
+                                        "results above and continue with the task."
+                                    ),
+                                    "_empty_recovery_synthetic": True,
+                                })
+                                continue
+    
+                            # ── Thinking-only prefill continuation ──────────
+                            # The model produced structured reasoning (via API
+                            # fields) but no visible text content.  Rather than
+                            # giving up, append the assistant message as-is and
+                            # continue — the model will see its own reasoning
+                            # on the next turn and produce the text portion.
+                            # Inspired by clawdbot's "incomplete-text" recovery.
+                            # Also covers Qwen3/Ollama in-content <think> blocks
+                            # (detected above as _has_inline_thinking).
+                            _has_structured = bool(
+                                getattr(assistant_message, "reasoning", None)
+                                or getattr(assistant_message, "reasoning_content", None)
+                                or getattr(assistant_message, "reasoning_details", None)
+                                or _has_inline_thinking
+                            )
+                            if _has_structured and self._thinking_prefill_retries < 2:
+                                self._thinking_prefill_retries += 1
+                                logger.info(
+                                    "Thinking-only response (no visible content) — "
+                                    "prefilling to continue (%d/2)",
+                                    self._thinking_prefill_retries,
+                                )
+                                self._emit_status(
+                                    f"↻ Thinking-only response — prefilling to continue "
+                                    f"({self._thinking_prefill_retries}/2)"
+                                )
+                                interim_msg = self._build_assistant_message(
+                                    assistant_message, "incomplete"
+                                )
+                                interim_msg["_thinking_prefill"] = True
+                                messages.append(interim_msg)
+                                self._session_messages = messages
+                                self._save_session_log(messages)
+                                continue
+    
+                            # ── Empty response retry ──────────────────────
+                            # Model returned nothing usable.  Retry up to 3
+                            # times before attempting fallback.  This covers
+                            # both truly empty responses (no content, no
+                            # reasoning) AND reasoning-only responses after
+                            # prefill exhaustion — models like mimo-v2-pro
+                            # always populate reasoning fields via OpenRouter,
+                            # so the old `not _has_structured` guard blocked
+                            # retries for every reasoning model after prefill.
+                            _truly_empty = not self._strip_think_blocks(
+                                final_response
+                            ).strip()
+                            _prefill_exhausted = (
+                                _has_structured
+                                and self._thinking_prefill_retries >= 2
+                            )
+                            if _truly_empty and (not _has_structured or _prefill_exhausted) and self._empty_content_retries < 3:
+                                self._empty_content_retries += 1
+                                logger.warning(
+                                    "Empty response (no content or reasoning) — "
+                                    "retry %d/3 (model=%s)",
+                                    self._empty_content_retries, self.model,
+                                )
+                                self._emit_status(
+                                    f"⚠️ Empty response from model — retrying "
+                                    f"({self._empty_content_retries}/3)"
+                                )
+                                continue
+    
+                            # ── Exhausted retries — try fallback provider ──
+                            # Before giving up with "(empty)", attempt to
+                            # switch to the next provider in the fallback
+                            # chain.  This covers the case where a model
+                            # (e.g. GLM-4.5-Air) consistently returns empty
+                            # due to context degradation or provider issues.
+                            if _truly_empty and self._fallback_chain:
+                                logger.warning(
+                                    "Empty response after %d retries — "
+                                    "attempting fallback (model=%s, provider=%s)",
+                                    self._empty_content_retries, self.model,
+                                    self.provider,
+                                )
+                                self._emit_status(
+                                    "⚠️ Model returning empty responses — "
+                                    "switching to fallback provider..."
+                                )
+                                if self._try_activate_fallback():
+                                    self._empty_content_retries = 0
+                                    self._emit_status(
+                                        f"↻ Switched to fallback: {self.model} "
+                                        f"({self.provider})"
+                                    )
+                                    logger.info(
+                                        "Fallback activated after empty responses: "
+                                        "now using %s on %s",
+                                        self.model, self.provider,
+                                    )
+                                    continue
+    
+                            # Exhausted retries and fallback chain (or no
+                            # fallback configured).  Fall through to the
+                            # "(empty)" terminal.
+                            _turn_exit_reason = "empty_response_exhausted"
+                            reasoning_text = self._extract_reasoning(assistant_message)
+                            self._drop_trailing_empty_response_scaffolding(messages)
+                            assistant_msg = self._build_assistant_message(assistant_message, finish_reason)
+                            assistant_msg["content"] = "(empty)"
+                            # This is a user-facing failure sentinel for the gateway,
+                            # not real assistant content. Persisting it makes later
+                            # "continue" turns replay assistant("(empty)") as if it
+                            # were a meaningful model response, which can keep long
+                            # tool-heavy sessions stuck in empty-response loops.
+                            assistant_msg["_empty_terminal_sentinel"] = True
+                            messages.append(assistant_msg)
+    
+                            if reasoning_text:
+                                reasoning_preview = reasoning_text[:500] + "..." if len(reasoning_text) > 500 else reasoning_text
+                                logger.warning(
+                                    "Reasoning-only response (no visible content) "
+                                    "after exhausting retries and fallback. "
+                                    "Reasoning: %s", reasoning_preview,
+                                )
+                                self._emit_status(
+                                    "⚠️ Model produced reasoning but no visible "
+                                    "response after all retries. Returning empty."
+                                )
+                            else:
+                                logger.warning(
+                                    "Empty response (no content or reasoning) "
+                                    "after %d retries. No fallback available. "
+                                    "model=%s provider=%s",
+                                    self._empty_content_retries, self.model,
+                                    self.provider,
+                                )
+                                self._emit_status(
+                                    "❌ Model returned no content after all retries"
+                                    + (" and fallback attempts." if self._fallback_chain else
+                                       ". No fallback providers configured.")
+                                )
+    
+                            final_response = "(empty)"
+                            break
+                        
+                        # Reset retry counter/signature on successful content
+                        self._empty_content_retries = 0
+                        self._thinking_prefill_retries = 0
+    
+                        if (
+                            self.api_mode == "codex_responses"
+                            and self.valid_tool_names
+                            and codex_ack_continuations < 2
+                            and self._looks_like_codex_intermediate_ack(
+                                user_message=user_message,
+                                assistant_content=final_response,
+                                messages=messages,
+                            )
+                        ):
+                            codex_ack_continuations += 1
+                            interim_msg = self._build_assistant_message(assistant_message, "incomplete")
+                            messages.append(interim_msg)
+                            self._emit_interim_assistant_message(interim_msg)
+    
+                            continue_msg = {
                                 "role": "user",
                                 "content": (
-                                    "You just executed tool calls but returned an "
-                                    "empty response. Please process the tool "
-                                    "results above and continue with the task."
+                                    "[System: Continue now. Execute the required tool calls and only "
+                                    "send your final answer after completing the task.]"
                                 ),
-                                "_empty_recovery_synthetic": True,
-                            })
-                            continue
-
-                        # ── Thinking-only prefill continuation ──────────
-                        # The model produced structured reasoning (via API
-                        # fields) but no visible text content.  Rather than
-                        # giving up, append the assistant message as-is and
-                        # continue — the model will see its own reasoning
-                        # on the next turn and produce the text portion.
-                        # Inspired by clawdbot's "incomplete-text" recovery.
-                        # Also covers Qwen3/Ollama in-content <think> blocks
-                        # (detected above as _has_inline_thinking).
-                        _has_structured = bool(
-                            getattr(assistant_message, "reasoning", None)
-                            or getattr(assistant_message, "reasoning_content", None)
-                            or getattr(assistant_message, "reasoning_details", None)
-                            or _has_inline_thinking
-                        )
-                        if _has_structured and self._thinking_prefill_retries < 2:
-                            self._thinking_prefill_retries += 1
-                            logger.info(
-                                "Thinking-only response (no visible content) — "
-                                "prefilling to continue (%d/2)",
-                                self._thinking_prefill_retries,
-                            )
-                            self._emit_status(
-                                f"↻ Thinking-only response — prefilling to continue "
-                                f"({self._thinking_prefill_retries}/2)"
-                            )
-                            interim_msg = self._build_assistant_message(
-                                assistant_message, "incomplete"
-                            )
-                            interim_msg["_thinking_prefill"] = True
-                            messages.append(interim_msg)
+                            }
+                            messages.append(continue_msg)
                             self._session_messages = messages
                             self._save_session_log(messages)
                             continue
-
-                        # ── Empty response retry ──────────────────────
-                        # Model returned nothing usable.  Retry up to 3
-                        # times before attempting fallback.  This covers
-                        # both truly empty responses (no content, no
-                        # reasoning) AND reasoning-only responses after
-                        # prefill exhaustion — models like mimo-v2-pro
-                        # always populate reasoning fields via OpenRouter,
-                        # so the old `not _has_structured` guard blocked
-                        # retries for every reasoning model after prefill.
-                        _truly_empty = not self._strip_think_blocks(
-                            final_response
-                        ).strip()
-                        _prefill_exhausted = (
-                            _has_structured
-                            and self._thinking_prefill_retries >= 2
-                        )
-                        if _truly_empty and (not _has_structured or _prefill_exhausted) and self._empty_content_retries < 3:
-                            self._empty_content_retries += 1
-                            logger.warning(
-                                "Empty response (no content or reasoning) — "
-                                "retry %d/3 (model=%s)",
-                                self._empty_content_retries, self.model,
+    
+                        codex_ack_continuations = 0
+    
+                        if truncated_response_prefix:
+                            final_response = truncated_response_prefix + final_response
+                            truncated_response_prefix = ""
+                            length_continue_retries = 0
+                        
+                        final_response = self._strip_think_blocks(final_response).strip()
+                        
+                        final_msg = self._build_assistant_message(assistant_message, finish_reason)
+    
+                        # Pop thinking-only prefill and empty-response retry
+                        # scaffolding before appending the final response.  These
+                        # internal turns are only for the next API retry and should
+                        # not become durable transcript context.
+                        while (
+                            messages
+                            and isinstance(messages[-1], dict)
+                            and (
+                                messages[-1].get("_thinking_prefill")
+                                or messages[-1].get("_empty_recovery_synthetic")
+                                or messages[-1].get("_empty_terminal_sentinel")
                             )
-                            self._emit_status(
-                                f"⚠️ Empty response from model — retrying "
-                                f"({self._empty_content_retries}/3)"
-                            )
+                        ):
+                            messages.pop()
+    
+                        messages.append(final_msg)
+                        
+                        _turn_exit_reason = f"text_response(finish_reason={finish_reason})"
+                        if not self.quiet_mode:
+                            self._safe_print(f"🎉 Conversation completed after {api_call_count} OpenAI-compatible API call(s)")
+                        break
+                    
+                except Exception as e:
+                    error_msg = f"Error during OpenAI-compatible API call #{api_call_count}: {str(e)}"
+                    try:
+                        print(f"❌ {error_msg}")
+                    except (OSError, ValueError):
+                        logger.error(error_msg)
+                    
+                    logger.debug("Outer loop error in API call #%d", api_call_count, exc_info=True)
+                    
+                    # If an assistant message with tool_calls was already appended,
+                    # the API expects a role="tool" result for every tool_call_id.
+                    # Fill in error results for any that weren't answered yet.
+                    for idx in range(len(messages) - 1, -1, -1):
+                        msg = messages[idx]
+                        if not isinstance(msg, dict):
+                            break
+                        if msg.get("role") == "tool":
                             continue
-
-                        # ── Exhausted retries — try fallback provider ──
-                        # Before giving up with "(empty)", attempt to
-                        # switch to the next provider in the fallback
-                        # chain.  This covers the case where a model
-                        # (e.g. GLM-4.5-Air) consistently returns empty
-                        # due to context degradation or provider issues.
-                        if _truly_empty and self._fallback_chain:
-                            logger.warning(
-                                "Empty response after %d retries — "
-                                "attempting fallback (model=%s, provider=%s)",
-                                self._empty_content_retries, self.model,
-                                self.provider,
-                            )
-                            self._emit_status(
-                                "⚠️ Model returning empty responses — "
-                                "switching to fallback provider..."
-                            )
-                            if self._try_activate_fallback():
-                                self._empty_content_retries = 0
-                                self._emit_status(
-                                    f"↻ Switched to fallback: {self.model} "
-                                    f"({self.provider})"
-                                )
-                                logger.info(
-                                    "Fallback activated after empty responses: "
-                                    "now using %s on %s",
-                                    self.model, self.provider,
-                                )
-                                continue
-
-                        # Exhausted retries and fallback chain (or no
-                        # fallback configured).  Fall through to the
-                        # "(empty)" terminal.
-                        _turn_exit_reason = "empty_response_exhausted"
-                        reasoning_text = self._extract_reasoning(assistant_message)
-                        self._drop_trailing_empty_response_scaffolding(messages)
-                        assistant_msg = self._build_assistant_message(assistant_message, finish_reason)
-                        assistant_msg["content"] = "(empty)"
-                        # This is a user-facing failure sentinel for the gateway,
-                        # not real assistant content. Persisting it makes later
-                        # "continue" turns replay assistant("(empty)") as if it
-                        # were a meaningful model response, which can keep long
-                        # tool-heavy sessions stuck in empty-response loops.
-                        assistant_msg["_empty_terminal_sentinel"] = True
-                        messages.append(assistant_msg)
-
-                        if reasoning_text:
-                            reasoning_preview = reasoning_text[:500] + "..." if len(reasoning_text) > 500 else reasoning_text
-                            logger.warning(
-                                "Reasoning-only response (no visible content) "
-                                "after exhausting retries and fallback. "
-                                "Reasoning: %s", reasoning_preview,
-                            )
-                            self._emit_status(
-                                "⚠️ Model produced reasoning but no visible "
-                                "response after all retries. Returning empty."
-                            )
-                        else:
-                            logger.warning(
-                                "Empty response (no content or reasoning) "
-                                "after %d retries. No fallback available. "
-                                "model=%s provider=%s",
-                                self._empty_content_retries, self.model,
-                                self.provider,
-                            )
-                            self._emit_status(
-                                "❌ Model returned no content after all retries"
-                                + (" and fallback attempts." if self._fallback_chain else
-                                   ". No fallback providers configured.")
-                            )
-
-                        final_response = "(empty)"
+                        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                            answered_ids = {
+                                m["tool_call_id"]
+                                for m in messages[idx + 1:]
+                                if isinstance(m, dict) and m.get("role") == "tool"
+                            }
+                            for tc in msg["tool_calls"]:
+                                if not tc or not isinstance(tc, dict): continue
+                                if tc["id"] not in answered_ids:
+                                    err_msg = {
+                                        "role": "tool",
+                                        "name": AIAgent._get_tool_call_name_static(tc),
+                                        "tool_call_id": tc["id"],
+                                        "content": f"Error executing tool: {error_msg}",
+                                    }
+                                    messages.append(err_msg)
                         break
                     
-                    # Reset retry counter/signature on successful content
-                    self._empty_content_retries = 0
-                    self._thinking_prefill_retries = 0
-
-                    if (
-                        self.api_mode == "codex_responses"
-                        and self.valid_tool_names
-                        and codex_ack_continuations < 2
-                        and self._looks_like_codex_intermediate_ack(
-                            user_message=user_message,
-                            assistant_content=final_response,
-                            messages=messages,
-                        )
-                    ):
-                        codex_ack_continuations += 1
-                        interim_msg = self._build_assistant_message(assistant_message, "incomplete")
-                        messages.append(interim_msg)
-                        self._emit_interim_assistant_message(interim_msg)
-
-                        continue_msg = {
-                            "role": "user",
-                            "content": (
-                                "[System: Continue now. Execute the required tool calls and only "
-                                "send your final answer after completing the task.]"
-                            ),
-                        }
-                        messages.append(continue_msg)
-                        self._session_messages = messages
-                        self._save_session_log(messages)
-                        continue
-
-                    codex_ack_continuations = 0
-
-                    if truncated_response_prefix:
-                        final_response = truncated_response_prefix + final_response
-                        truncated_response_prefix = ""
-                        length_continue_retries = 0
-                    
-                    final_response = self._strip_think_blocks(final_response).strip()
-                    
-                    final_msg = self._build_assistant_message(assistant_message, finish_reason)
-
-                    # Pop thinking-only prefill and empty-response retry
-                    # scaffolding before appending the final response.  These
-                    # internal turns are only for the next API retry and should
-                    # not become durable transcript context.
-                    while (
-                        messages
-                        and isinstance(messages[-1], dict)
-                        and (
-                            messages[-1].get("_thinking_prefill")
-                            or messages[-1].get("_empty_recovery_synthetic")
-                            or messages[-1].get("_empty_terminal_sentinel")
-                        )
-                    ):
-                        messages.pop()
-
-                    messages.append(final_msg)
-                    
-                    _turn_exit_reason = f"text_response(finish_reason={finish_reason})"
-                    if not self.quiet_mode:
-                        self._safe_print(f"🎉 Conversation completed after {api_call_count} OpenAI-compatible API call(s)")
-                    break
-                
-            except Exception as e:
-                error_msg = f"Error during OpenAI-compatible API call #{api_call_count}: {str(e)}"
-                try:
-                    print(f"❌ {error_msg}")
-                except (OSError, ValueError):
-                    logger.error(error_msg)
-                
-                logger.debug("Outer loop error in API call #%d", api_call_count, exc_info=True)
-                
-                # If an assistant message with tool_calls was already appended,
-                # the API expects a role="tool" result for every tool_call_id.
-                # Fill in error results for any that weren't answered yet.
-                for idx in range(len(messages) - 1, -1, -1):
-                    msg = messages[idx]
-                    if not isinstance(msg, dict):
+                    # Non-tool errors don't need a synthetic message injected.
+                    # The error is already printed to the user (line above), and
+                    # the retry loop continues.  Injecting a fake user/assistant
+                    # message pollutes history, burns tokens, and risks violating
+                    # role-alternation invariants.
+    
+                    # If we're near the limit, break to avoid infinite loops
+                    if api_call_count >= self.max_iterations - 1:
+                        _turn_exit_reason = f"error_near_max_iterations({error_msg[:80]})"
+                        final_response = f"I apologize, but I encountered repeated errors: {error_msg}"
+                        # Append as assistant so the history stays valid for
+                        # session resume (avoids consecutive user messages).
+                        messages.append({"role": "assistant", "content": final_response})
                         break
-                    if msg.get("role") == "tool":
-                        continue
-                    if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                        answered_ids = {
-                            m["tool_call_id"]
-                            for m in messages[idx + 1:]
-                            if isinstance(m, dict) and m.get("role") == "tool"
-                        }
-                        for tc in msg["tool_calls"]:
-                            if not tc or not isinstance(tc, dict): continue
-                            if tc["id"] not in answered_ids:
-                                err_msg = {
-                                    "role": "tool",
-                                    "name": AIAgent._get_tool_call_name_static(tc),
-                                    "tool_call_id": tc["id"],
-                                    "content": f"Error executing tool: {error_msg}",
-                                }
-                                messages.append(err_msg)
-                    break
-                
-                # Non-tool errors don't need a synthetic message injected.
-                # The error is already printed to the user (line above), and
-                # the retry loop continues.  Injecting a fake user/assistant
-                # message pollutes history, burns tokens, and risks violating
-                # role-alternation invariants.
-
-                # If we're near the limit, break to avoid infinite loops
-                if api_call_count >= self.max_iterations - 1:
-                    _turn_exit_reason = f"error_near_max_iterations({error_msg[:80]})"
-                    final_response = f"I apologize, but I encountered repeated errors: {error_msg}"
-                    # Append as assistant so the history stays valid for
-                    # session resume (avoids consecutive user messages).
-                    messages.append({"role": "assistant", "content": final_response})
-                    break
-        
-        if final_response is None and (
-            api_call_count >= self.max_iterations
-            or self.iteration_budget.remaining <= 0
-        ):
-            # Budget exhausted — ask the model for a summary via one extra
-            # API call with tools stripped.  _handle_max_iterations injects a
-            # user message and makes a single toolless request.
-            _turn_exit_reason = f"max_iterations_reached({api_call_count}/{self.max_iterations})"
-            self._emit_status(
-                f"⚠️ Iteration budget exhausted ({api_call_count}/{self.max_iterations}) "
-                "— asking model to summarise"
-            )
-            if not self.quiet_mode:
-                self._safe_print(
-                    f"\n⚠️  Iteration budget exhausted ({api_call_count}/{self.max_iterations}) "
-                    "— requesting summary..."
+            
+            if final_response is None and (
+                api_call_count >= self.max_iterations
+                or self.iteration_budget.remaining <= 0
+            ):
+                # Budget exhausted — ask the model for a summary via one extra
+                # API call with tools stripped.  _handle_max_iterations injects a
+                # user message and makes a single toolless request.
+                _turn_exit_reason = f"max_iterations_reached({api_call_count}/{self.max_iterations})"
+                self._emit_status(
+                    f"⚠️ Iteration budget exhausted ({api_call_count}/{self.max_iterations}) "
+                    "— asking model to summarise"
                 )
-            final_response = self._handle_max_iterations(messages, api_call_count)
-
-            # If running as a kanban worker, block the task so the dispatcher
-            # knows the worker could not complete (rather than treating it as a
-            # protocol violation).  The agent loop strips tools before calling
-            # _handle_max_iterations, so the model cannot call kanban_block
-            # itself — we must do it on its behalf.
-            _kanban_task = os.environ.get("HERMES_KANBAN_TASK")
-            if _kanban_task:
-                try:
-                    handle_function_call(
-                        "kanban_block",
-                        {
-                            "task_id": _kanban_task,
-                            "reason": (
-                                f"Iteration budget exhausted "
-                                f"({api_call_count}/{self.max_iterations}) — "
-                                "task could not complete within the allowed "
-                                "iterations"
-                            ),
-                        },
-                        task_id=effective_task_id,
+                if not self.quiet_mode:
+                    self._safe_print(
+                        f"\n⚠️  Iteration budget exhausted ({api_call_count}/{self.max_iterations}) "
+                        "— requesting summary..."
                     )
-                    logger.info(
-                        "kanban_block called for task %s after iteration "
-                        "exhaustion (%d/%d)",
-                        _kanban_task, api_call_count, self.max_iterations,
-                    )
-                except Exception:
-                    logger.warning(
-                        "Failed to call kanban_block after iteration "
-                        "exhaustion for task %s",
-                        _kanban_task,
-                        exc_info=True,
-                    )
-
-        # Determine if conversation completed successfully
+                final_response = self._handle_max_iterations(messages, api_call_count)
+    
+                # If running as a kanban worker, block the task so the dispatcher
+                # knows the worker could not complete (rather than treating it as a
+                # protocol violation).  The agent loop strips tools before calling
+                # _handle_max_iterations, so the model cannot call kanban_block
+                # itself — we must do it on its behalf.
+                _kanban_task = os.environ.get("HERMES_KANBAN_TASK")
+                if _kanban_task:
+                    try:
+                        handle_function_call(
+                            "kanban_block",
+                            {
+                                "task_id": _kanban_task,
+                                "reason": (
+                                    f"Iteration budget exhausted "
+                                    f"({api_call_count}/{self.max_iterations}) — "
+                                    "task could not complete within the allowed "
+                                    "iterations"
+                                ),
+                            },
+                            task_id=effective_task_id,
+                        )
+                        logger.info(
+                            "kanban_block called for task %s after iteration "
+                            "exhaustion (%d/%d)",
+                            _kanban_task, api_call_count, self.max_iterations,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to call kanban_block after iteration "
+                            "exhaustion for task %s",
+                            _kanban_task,
+                            exc_info=True,
+                        )
+    
+            # Determine if conversation completed successfully
         completed = final_response is not None and api_call_count < self.max_iterations
 
         # Save trajectory if enabled.  ``user_message`` may be a multimodal
