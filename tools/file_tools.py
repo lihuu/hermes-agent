@@ -446,6 +446,7 @@ def clear_file_ops_cache(task_id: str = None):
 
 def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = "default") -> str:
     """Read a file with pagination and line numbers."""
+    logger.debug(f"read_file_tool: path='{path}', offset={offset}, limit={limit}, task_id='{task_id}'")
     try:
         offset, limit = normalize_read_pagination(offset, limit)
 
@@ -515,6 +516,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = 
                         _cap_read_tracker_data(task_data)
 
                     if hits >= 2:
+                        logger.debug(f"read_file_tool: HARD BLOCKED dedup hit for {dedup_key}")
                         return json.dumps({
                             "error": (
                                 f"BLOCKED: You have called read_file on this "
@@ -529,6 +531,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = 
                             "already_read": hits + 1,
                         }, ensure_ascii=False)
 
+                    logger.debug(f"read_file_tool: dedup status 'unchanged' for {dedup_key}")
                     return json.dumps({
                         "status": "unchanged",
                         "message": _READ_DEDUP_STATUS_MESSAGE,
@@ -542,6 +545,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = 
         # ── Perform the read ──────────────────────────────────────────
         file_ops = _get_file_ops(task_id)
         result = file_ops.read_file(path, offset, limit)
+        logger.debug(f"read_file_tool: physical read complete for '{path}' ({offset}-{offset+limit-1})")
         result_dict = result.to_dict()
 
         # ── Character-count guard ─────────────────────────────────────

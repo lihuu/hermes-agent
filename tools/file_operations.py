@@ -542,7 +542,15 @@ class ShellFileOperations(FileOperations):
 
         # Cache for command availability checks
         self._command_cache: Dict[str, bool] = {}
-    
+
+    def _is_local(self) -> bool:
+        """Return True if the environment is a LocalEnvironment.
+
+        Avoids explicit import of LocalEnvironment to prevent circularity.
+        """
+        env_cls = self.env.__class__.__name__
+        return env_cls == "LocalEnvironment"
+
     def _exec(self, command: str, cwd: str = None, timeout: int = None,
               stdin_data: str = None) -> ExecuteResult:
         """Execute command via terminal backend.
@@ -691,76 +699,117 @@ class ShellFileOperations(FileOperations):
         path = self._expand_path(path)
         
         offset, limit = normalize_read_pagination(offset, limit)
-        
-        # Check if file exists and get size (wc -c is POSIX, works on Linux + macOS)
-        stat_cmd = f"wc -c < {self._escape_shell_arg(path)} 2>/dev/null"
-        stat_result = self._exec(stat_cmd)
-        
-        if stat_result.exit_code != 0:
-            # File not found - try to suggest similar files
-            return self._suggest_similar_files(path)
-        
-        stat_output = _strip_terminal_fence_leaks(stat_result.stdout)
-        try:
-            file_size = int(stat_output.strip())
-        except ValueError:
-            file_size = 0
-        
-        # Check if file is too large
-        if file_size > MAX_FILE_SIZE:
-            # Still try to read, but warn
-            pass
-        
-        # Images are never inlined — redirect to the vision tool
-        if self._is_image(path):
-            return ReadResult(
-                is_image=True,
-                is_binary=True,
-                file_size=file_size,
-                hint=(
-                    "Image file detected. Automatically redirected to vision_analyze tool. "
-                    "Use vision_analyze with this file path to inspect the image contents."
-                ),
-            )
-        
-        # Read a sample to check for binary content
-        sample_cmd = f"head -c 1000 {self._escape_shell_arg(path)} 2>/dev/null"
-        sample_result = self._exec(sample_cmd)
-        sample_output = _strip_terminal_fence_leaks(sample_result.stdout)
-        
-        if self._is_likely_binary(path, sample_output):
-            return ReadResult(
-                is_binary=True,
-                file_size=file_size,
-                error="Binary file - cannot display as text. Use appropriate tools to handle this file type."
-            )
-        
-        # Read with pagination using sed
         end_line = offset + limit - 1
-        read_cmd = f"sed -n '{offset},{end_line}p' {self._escape_shell_arg(path)}"
-        read_result = self._exec(read_cmd)
         
-        if read_result.exit_code != 0:
-            return ReadResult(error=f"Failed to read file: {read_result.stdout}")
-        read_output = _strip_terminal_fence_leaks(read_result.stdout)
+        # --- OPTIMIZATION: Local Fast Path ---
+        if self._is_local():
+            # Resolve relative path using the environment's live cwd
+            effective_cwd = getattr(self.env, 'cwd', None) or self.cwd
+            abs_path = os.path.abspath(os.path.join(effective_cwd, os.path.expanduser(path)))
+            
+            if not os.path.exists(abs_path):
+                return self._suggest_similar_files(path)
+            
+            try:
+                file_size = os.path.getsize(abs_path)
+            except OSError:
+                file_size = 0
+            
+            # Images are never inlined — redirect to the vision tool
+            if self._is_image(abs_path):
+                return ReadResult(
+                    is_image=True,
+                    is_binary=True,
+                    file_size=file_size,
+                    hint=(
+                        "Image file detected. Automatically redirected to vision_analyze tool. "
+                        "Use vision_analyze with this file path to inspect the image contents."
+                    ),
+                )
+            
+            try:
+                # Read a sample for binary detection
+                with open(abs_path, 'rb') as f:
+                    sample_bytes = f.read(1000)
+                    sample_text = sample_bytes.decode('utf-8', errors='replace')
+                
+                if self._is_likely_binary(abs_path, sample_text):
+                    return ReadResult(
+                        is_binary=True,
+                        file_size=file_size,
+                        error="Binary file - cannot display as text. Use appropriate tools to handle this file type."
+                    )
+                
+                # Native read with pagination
+                with open(abs_path, 'r', errors='replace') as f:
+                    # For small files (under 50KB limit), readlines is fast and simple
+                    all_lines = f.readlines()
+                    total_lines = len(all_lines)
+                    # slicing is 0-indexed
+                    read_output = "".join(all_lines[offset-1 : end_line])
+                    truncated = total_lines > end_line
+                    content = read_output
+            except Exception as e:
+                return ReadResult(error=f"Failed to read file natively: {str(e)}")
         
-        # Get total line count
-        wc_cmd = f"wc -l < {self._escape_shell_arg(path)}"
-        wc_result = self._exec(wc_cmd)
-        wc_output = _strip_terminal_fence_leaks(wc_result.stdout)
-        try:
-            total_lines = int(wc_output.strip())
-        except ValueError:
-            total_lines = 0
+        else:
+            # --- OPTIMIZATION: Combined Shell Path ---
+            # Single exec for size, content, and line count using a boundary marker.
+            boundary = f"__HERMES_READ_{os.getpid()}__"
+            cmd = (
+                f"{{ "
+                f"wc -c < {self._escape_shell_arg(path)}; "
+                f"sed -n '{offset},{end_line}p; {end_line}q' {self._escape_shell_arg(path)}; "
+                f"echo '{boundary}'; "
+                f"wc -l < {self._escape_shell_arg(path)}; "
+                f"}} 2>/dev/null"
+            )
+            res = self._exec(cmd)
+            
+            if res.exit_code != 0:
+                # File not found or error - try to suggest similar files
+                return self._suggest_similar_files(path)
+            
+            parts = res.stdout.split(boundary)
+            if len(parts) < 2:
+                return ReadResult(error=f"Execution failed to return full data: {res.stdout}")
+            
+            header_and_content = _strip_terminal_fence_leaks(parts[0]).splitlines(keepends=True)
+            footer = _strip_terminal_fence_leaks(parts[1]).strip()
+            
+            try:
+                file_size = int(header_and_content[0].strip())
+                read_output = "".join(header_and_content[1:])
+            except (ValueError, IndexError):
+                file_size = 0
+                read_output = "".join(header_and_content)
+                
+            try:
+                total_lines = int(footer)
+            except ValueError:
+                total_lines = 0
+            
+            # Check for binary/image on the results
+            if self._is_image(path):
+                return ReadResult(is_image=True, is_binary=True, file_size=file_size)
+            
+            if self._is_likely_binary(path, read_output[:1000]):
+                return ReadResult(
+                    is_binary=True,
+                    file_size=file_size,
+                    error="Binary file - cannot display as text."
+                )
+            
+            content = read_output
+            truncated = total_lines > end_line
         
-        # Check if truncated
-        truncated = total_lines > end_line
+        # Common post-processing for both paths
         hint = None
         if truncated:
             hint = f"Use offset={end_line + 1} to continue reading (showing {offset}-{end_line} of {total_lines} lines)"
         
         return ReadResult(
-            content=self._add_line_numbers(read_output, offset),
+            content=self._add_line_numbers(content, offset),
             total_lines=total_lines,
             file_size=file_size,
             truncated=truncated,
@@ -826,29 +875,69 @@ class ShellFileOperations(FileOperations):
         Uses cat so the full file is returned regardless of size.
         """
         path = self._expand_path(path)
-        stat_cmd = f"wc -c < {self._escape_shell_arg(path)} 2>/dev/null"
-        stat_result = self._exec(stat_cmd)
-        if stat_result.exit_code != 0:
+        
+        # --- OPTIMIZATION: Local Fast Path ---
+        if self._is_local():
+            effective_cwd = getattr(self.env, 'cwd', None) or self.cwd
+            abs_path = os.path.abspath(os.path.join(effective_cwd, os.path.expanduser(path)))
+            
+            if not os.path.exists(abs_path):
+                return self._suggest_similar_files(path)
+            
+            try:
+                file_size = os.path.getsize(abs_path)
+            except OSError:
+                file_size = 0
+                
+            if self._is_image(abs_path):
+                return ReadResult(is_image=True, is_binary=True, file_size=file_size)
+            
+            try:
+                # Binary detection
+                with open(abs_path, 'rb') as f:
+                    sample = f.read(1000).decode('utf-8', errors='replace')
+                if self._is_likely_binary(abs_path, sample):
+                    return ReadResult(is_binary=True, file_size=file_size, error="Binary file — cannot display as text.")
+                
+                with open(abs_path, 'r', errors='replace') as f:
+                    content = f.read()
+                return ReadResult(content=content, file_size=file_size)
+            except Exception as e:
+                return ReadResult(error=str(e))
+
+        # --- OPTIMIZATION: Combined Shell Path ---
+        boundary = f"__HERMES_RAW_{os.getpid()}__"
+        cmd = (
+            f"{{ "
+            f"wc -c < {self._escape_shell_arg(path)}; "
+            f"cat {self._escape_shell_arg(path)}; "
+            f"echo '{boundary}'; "
+            f"}} 2>/dev/null"
+        )
+        res = self._exec(cmd)
+        if res.exit_code != 0:
             return self._suggest_similar_files(path)
-        stat_output = _strip_terminal_fence_leaks(stat_result.stdout)
+            
+        parts = res.stdout.split(boundary)
+        header_and_content = _strip_terminal_fence_leaks(parts[0]).splitlines(keepends=True)
+        
         try:
-            file_size = int(stat_output.strip())
-        except ValueError:
+            file_size = int(header_and_content[0].strip())
+            content = "".join(header_and_content[1:])
+        except (ValueError, IndexError):
             file_size = 0
+            content = "".join(header_and_content)
+            
         if self._is_image(path):
             return ReadResult(is_image=True, is_binary=True, file_size=file_size)
-        sample_result = self._exec(f"head -c 1000 {self._escape_shell_arg(path)} 2>/dev/null")
-        sample_output = _strip_terminal_fence_leaks(sample_result.stdout)
-        if self._is_likely_binary(path, sample_output):
+        if self._is_likely_binary(path, content[:1000]):
             return ReadResult(
                 is_binary=True, file_size=file_size,
                 error="Binary file — cannot display as text."
             )
-        cat_result = self._exec(f"cat {self._escape_shell_arg(path)}")
-        if cat_result.exit_code != 0:
-            return ReadResult(error=f"Failed to read file: {cat_result.stdout}")
+            
         return ReadResult(
-            content=_strip_terminal_fence_leaks(cat_result.stdout),
+            content=content,
             file_size=file_size,
         )
 
