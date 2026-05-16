@@ -3,7 +3,8 @@ from agent.persistence import (
     FileGatewaySessionIndexStore,
     FileTranscriptStore,
 )
-from agent.persistence.factory import create_gateway_persistence
+from agent.persistence.factory import create_configured_session_store, create_gateway_persistence
+import agent.persistence.factory as factory_module
 
 
 class PrimaryStore:
@@ -71,13 +72,83 @@ def test_create_gateway_persistence_can_disable_transcript_mirror(tmp_path):
     assert persistence.transcript_store.mirror_store is None
 
 
+def test_create_gateway_persistence_supports_postgresql_backend(tmp_path, monkeypatch):
+    captured = {}
+
+    class FakePostgreSQLStore:
+        def __init__(self, *, dsn):
+            captured["dsn"] = dsn
+
+        def get_messages_as_conversation(self, session_id):
+            return []
+
+        def append_message(self, *args, **kwargs):
+            return 1
+
+        def replace_messages(self, session_id, messages):
+            return None
+
+    monkeypatch.setattr(factory_module, "PostgreSQLSessionStore", FakePostgreSQLStore)
+
+    persistence = create_gateway_persistence(
+        sessions_dir=tmp_path,
+        entry_from_dict=lambda data: data,
+        entry_to_dict=lambda entry: entry,
+        storage_config={
+            "backend": "postgresql",
+            "postgresql": {"dsn": "postgresql://hermes:test@localhost:5432/hermes"},
+        },
+    )
+
+    assert isinstance(persistence.primary_store, FakePostgreSQLStore)
+    assert captured["dsn"] == "postgresql://hermes:test@localhost:5432/hermes"
+
+
+def test_create_configured_session_store_supports_sqlite_backend(monkeypatch):
+    class FakeSQLiteStore:
+        def __init__(self):
+            self.marker = "sqlite"
+
+    monkeypatch.setattr(factory_module, "SQLiteSessionStore", FakeSQLiteStore)
+
+    store = create_configured_session_store(
+        config={"sessions": {"storage": {"backend": "sqlite"}}}
+    )
+
+    assert isinstance(store, FakeSQLiteStore)
+
+
+def test_create_configured_session_store_supports_postgresql_backend(monkeypatch):
+    captured = {}
+
+    class FakePostgreSQLStore:
+        def __init__(self, *, dsn):
+            captured["dsn"] = dsn
+
+    monkeypatch.setattr(factory_module, "PostgreSQLSessionStore", FakePostgreSQLStore)
+
+    store = create_configured_session_store(
+        config={
+            "sessions": {
+                "storage": {
+                    "backend": "postgresql",
+                    "postgresql": {"dsn": "postgresql://cfg-user:cfg-pass@localhost:5432/hermes"},
+                }
+            }
+        }
+    )
+
+    assert isinstance(store, FakePostgreSQLStore)
+    assert captured["dsn"] == "postgresql://cfg-user:cfg-pass@localhost:5432/hermes"
+
+
 def test_create_gateway_persistence_rejects_unsupported_backend(tmp_path):
     try:
         create_gateway_persistence(
             sessions_dir=tmp_path,
             entry_from_dict=lambda data: data,
             entry_to_dict=lambda entry: entry,
-            storage_config={"backend": "postgres"},
+            storage_config={"backend": "duckdb"},
         )
     except ValueError as exc:
         assert "Unsupported session storage backend" in str(exc)

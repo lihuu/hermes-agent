@@ -71,8 +71,9 @@ def _get_sessions_dir() -> Path:
 def _get_session_db():
     """Get a SessionDB instance for reading message transcripts."""
     try:
-        from hermes_state import SessionDB
-        return SessionDB()
+        from agent.persistence.factory import create_configured_session_store
+
+        return create_configured_session_store()
     except Exception as e:
         logger.debug("SessionDB unavailable: %s", e)
         return None

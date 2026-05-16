@@ -1452,12 +1452,15 @@ DEFAULT_CONFIG = {
     # reports 384MB+ databases with 68K+ messages, which slows down FTS5
     # inserts, /resume listing, and insights queries.
     "sessions": {
-        # Session persistence backend selection. Phase 1 keeps SQLite as the
-        # only primary backend while JSONL remains the legacy transcript mirror.
+        # Session persistence backend selection. JSONL remains the legacy
+        # transcript mirror regardless of the primary backend.
         "storage": {
             "backend": "sqlite",
             "transcript_mirror": "jsonl",
             "prefer_longer_transcript_on_load": True,
+            "postgresql": {
+                "dsn": "",
+            },
         },
         # When true, prune ended sessions older than retention_days once
         # per (roughly) min_interval_hours at CLI/gateway/cron startup.

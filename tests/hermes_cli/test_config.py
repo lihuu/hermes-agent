@@ -77,6 +77,7 @@ class TestLoadConfigDefaults:
         assert storage["backend"] == "sqlite"
         assert storage["transcript_mirror"] == "jsonl"
         assert storage["prefer_longer_transcript_on_load"] is True
+        assert storage["postgresql"]["dsn"] == ""
 
     def test_legacy_root_level_max_turns_migrates_to_agent_config(self, tmp_path):
         with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):

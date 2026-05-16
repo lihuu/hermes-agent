@@ -207,9 +207,9 @@ def _create_session_db_for_oneshot():
     advertised but every call returns "Session database not available.".
     """
     try:
-        from hermes_state import SessionDB
+        from agent.persistence.factory import create_configured_session_store
 
-        return SessionDB()
+        return create_configured_session_store()
     except Exception as exc:
         logging.debug("SQLite session store not available for oneshot mode: %s", exc)
         return None

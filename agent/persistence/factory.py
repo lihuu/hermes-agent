@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, Mapping, Optional
 from .composite_transcript_store import CompositeTranscriptStore
 from .file_gateway_index_store import FileGatewaySessionIndexStore
 from .file_transcript_store import FileTranscriptStore
+from .postgresql_session_store import PostgreSQLSessionStore
 from .sqlite_session_store import SQLiteSessionStore
 
 
@@ -18,6 +19,57 @@ class GatewayPersistence:
     gateway_index_store: FileGatewaySessionIndexStore
     transcript_mirror_store: FileTranscriptStore
     transcript_store: CompositeTranscriptStore
+
+
+def _normalize_storage_config(storage_config: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
+    return storage_config or {}
+
+
+def _create_primary_store_factory(storage_config: Mapping[str, Any]) -> Callable[[], Any]:
+    backend = str(storage_config.get("backend", "sqlite")).strip().lower()
+    if backend not in {"sqlite", "postgresql", "postgres"}:
+        raise ValueError(
+            f"Unsupported session storage backend '{backend}'. "
+            "Use 'sqlite' or 'postgresql'."
+        )
+    if backend == "sqlite":
+        return SQLiteSessionStore
+
+    postgres_config = storage_config.get("postgresql") or {}
+    dsn = str(
+        postgres_config.get("dsn") or storage_config.get("postgresql_dsn") or ""
+    ).strip()
+
+    def _create_postgres_store() -> PostgreSQLSessionStore:
+        return PostgreSQLSessionStore(dsn=dsn or None)
+
+    return _create_postgres_store
+
+
+def create_configured_session_store(
+    *,
+    storage_config: Optional[Mapping[str, Any]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+) -> Any:
+    """Create the primary session store selected by config.
+
+    When `storage_config` is omitted, this lazily loads `config.yaml` via
+    `hermes_cli.config.load_config()` and uses `sessions.storage`.
+    """
+    resolved_storage_config = storage_config
+    if resolved_storage_config is None:
+        resolved_config = config
+        if resolved_config is None:
+            from hermes_cli.config import load_config
+
+            resolved_config = load_config()
+        sessions_config = resolved_config.get("sessions") or {}
+        resolved_storage_config = sessions_config.get("storage") or {}
+
+    primary_store_factory = _create_primary_store_factory(
+        _normalize_storage_config(resolved_storage_config)
+    )
+    return primary_store_factory()
 
 
 def create_gateway_persistence(
@@ -30,7 +82,7 @@ def create_gateway_persistence(
     storage_config: Optional[Mapping[str, Any]] = None,
 ) -> GatewayPersistence:
     """Build the persistence stores needed by `gateway.session.SessionStore`."""
-    storage_config = storage_config or {}
+    storage_config = _normalize_storage_config(storage_config)
     backend = str(storage_config.get("backend", "sqlite")).strip().lower()
     transcript_mirror = (
         str(storage_config.get("transcript_mirror", "jsonl")).strip().lower()
@@ -46,11 +98,7 @@ def create_gateway_persistence(
     else:
         prefer_longer = bool(prefer_longer)
 
-    if backend != "sqlite":
-        raise ValueError(
-            f"Unsupported session storage backend '{backend}'. "
-            "Only 'sqlite' is available in this phase."
-        )
+    _create_primary_store_factory(storage_config)
     if transcript_mirror not in {"jsonl", "none", "off", "disabled"}:
         raise ValueError(
             f"Unsupported transcript mirror '{transcript_mirror}'. "
@@ -58,7 +106,7 @@ def create_gateway_persistence(
         )
 
     if primary_store_factory is None:
-        primary_store_factory = SQLiteSessionStore
+        primary_store_factory = _create_primary_store_factory(storage_config)
 
     primary_store = None
     try:
