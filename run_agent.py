@@ -1937,7 +1937,7 @@ class AIAgent:
             max_file_size_mb=checkpoint_max_file_size_mb,
         )
         
-        # SQLite session store (optional -- provided by CLI or gateway)
+        # Session/message persistence store (optional -- provided by CLI or gateway)
         self._session_db = session_db
         self._parent_session_id = parent_session_id
         self._last_flushed_db_idx = 0  # tracks DB-write cursor to prevent duplicate writes
@@ -4410,7 +4410,7 @@ class AIAgent:
                 msg["content"] = override
 
     def _persist_session(self, messages: List[Dict], conversation_history: List[Dict] = None):
-        """Save session state to both JSON log and SQLite on any exit path.
+        """Save session state to both JSON log and persistent message storage on any exit path.
 
         Ensures conversations are never lost, even on errors or early returns.
         """
@@ -4418,7 +4418,7 @@ class AIAgent:
         self._apply_persist_user_message_override(messages)
         self._session_messages = messages
         self._save_session_log(messages)
-        self._flush_messages_to_session_db(messages, conversation_history)
+        self._flush_messages_to_persistence(messages, conversation_history)
 
     def _drop_trailing_empty_response_scaffolding(self, messages: List[Dict]) -> None:
         """Remove private empty-response retry/failure scaffolding from transcript tails.
@@ -4573,8 +4573,8 @@ class AIAgent:
 
         return repairs
 
-    def _flush_messages_to_session_db(self, messages: List[Dict], conversation_history: List[Dict] = None):
-        """Persist any un-flushed messages to the SQLite session store.
+    def _flush_messages_to_persistence(self, messages: List[Dict], conversation_history: List[Dict] = None):
+        """Persist any un-flushed messages to the configured message store.
 
         Uses _last_flushed_db_idx to track which messages have already been
         written, so repeated calls (from multiple exit paths) only write
@@ -4633,6 +4633,10 @@ class AIAgent:
             self._last_flushed_db_idx = len(messages)
         except Exception as e:
             logger.warning("Session DB append_message failed: %s", e)
+
+    def _flush_messages_to_session_db(self, messages: List[Dict], conversation_history: List[Dict] = None):
+        """Backward-compatible wrapper for the old SQLite-specific flush name."""
+        self._flush_messages_to_persistence(messages, conversation_history)
 
     def _get_messages_up_to_last_assistant(self, messages: List[Dict]) -> List[Dict]:
         """
@@ -7516,56 +7520,57 @@ class AIAgent:
         def _call():
             if _current_session_id:
                 hermes_logging.set_session_context(_current_session_id)
-            try:
-                if self.api_mode == "codex_responses":
-                    request_client_holder["client"] = self._create_request_openai_client(
-                        reason="codex_stream_request",
-                        api_kwargs=api_kwargs,
-                    )
-                    result["response"] = self._run_codex_stream(
-                        api_kwargs,
-                        client=request_client_holder["client"],
-                        on_first_delta=getattr(self, "_codex_on_first_delta", None),
-                    )
-                elif self.api_mode == "anthropic_messages":
-                    result["response"] = self._anthropic_messages_create(api_kwargs)
-                elif self.api_mode == "bedrock_converse":
-                    # Bedrock uses boto3 directly — no OpenAI client needed.
-                    # normalize_converse_response produces an OpenAI-compatible
-                    # SimpleNamespace so the rest of the agent loop can treat
-                    # bedrock responses like chat_completions responses.
-                    from agent.bedrock_adapter import (
-                        _get_bedrock_runtime_client,
-                        invalidate_runtime_client,
-                        is_stale_connection_error,
-                        normalize_converse_response,
-                    )
-                    region = api_kwargs.pop("__bedrock_region__", "us-east-1")
-                    api_kwargs.pop("__bedrock_converse__", None)
-                    client = _get_bedrock_runtime_client(region)
-                    try:
-                        raw_response = client.converse(**api_kwargs)
-                    except Exception as _bedrock_exc:
-                        # Evict the cached client on stale-connection failures
-                        # so the outer retry loop builds a fresh client/pool.
-                        if is_stale_connection_error(_bedrock_exc):
-                            invalidate_runtime_client(region)
-                        raise
-                    result["response"] = normalize_converse_response(raw_response)
-                else:
-                    request_client_holder["client"] = self._create_request_openai_client(
-                        reason="chat_completion_request",
-                        api_kwargs=api_kwargs,
-                    )
-                    from hermes_logging import perf_track
-                    with perf_track("llm_call", turn=self._api_call_count + 1, model=self.model):
+            
+            from hermes_logging import perf_track
+            with perf_track("llm_call", turn=self._api_call_count + 1, model=self.model):
+                try:
+                    if self.api_mode == "codex_responses":
+                        request_client_holder["client"] = self._create_request_openai_client(
+                            reason="codex_stream_request",
+                            api_kwargs=api_kwargs,
+                        )
+                        result["response"] = self._run_codex_stream(
+                            api_kwargs,
+                            client=request_client_holder["client"],
+                            on_first_delta=getattr(self, "_codex_on_first_delta", None),
+                        )
+                    elif self.api_mode == "anthropic_messages":
+                        result["response"] = self._anthropic_messages_create(api_kwargs)
+                    elif self.api_mode == "bedrock_converse":
+                        # Bedrock uses boto3 directly — no OpenAI client needed.
+                        # normalize_converse_response produces an OpenAI-compatible
+                        # SimpleNamespace so the rest of the agent loop can treat
+                        # bedrock responses like chat_completions responses.
+                        from agent.bedrock_adapter import (
+                            _get_bedrock_runtime_client,
+                            invalidate_runtime_client,
+                            is_stale_connection_error,
+                            normalize_converse_response,
+                        )
+                        region = api_kwargs.pop("__bedrock_region__", "us-east-1")
+                        api_kwargs.pop("__bedrock_converse__", None)
+                        client = _get_bedrock_runtime_client(region)
+                        try:
+                            raw_response = client.converse(**api_kwargs)
+                        except Exception as _bedrock_exc:
+                            # Evict the cached client on stale-connection failures
+                            # so the outer retry loop builds a fresh client/pool.
+                            if is_stale_connection_error(_bedrock_exc):
+                                invalidate_runtime_client(region)
+                            raise
+                        result["response"] = normalize_converse_response(raw_response)
+                    else:
+                        request_client_holder["client"] = self._create_request_openai_client(
+                            reason="chat_completion_request",
+                            api_kwargs=api_kwargs,
+                        )
                         result["response"] = request_client_holder["client"].chat.completions.create(**api_kwargs)
-            except Exception as e:
-                result["error"] = e
-            finally:
-                request_client = request_client_holder.get("client")
-                if request_client is not None:
-                    self._close_request_openai_client(request_client, reason="request_complete")
+                except Exception as e:
+                    result["error"] = e
+                finally:
+                    request_client = request_client_holder.get("client")
+                    if request_client is not None:
+                        self._close_request_openai_client(request_client, reason="request_complete")
 
         # ── Stale-call timeout (mirrors streaming stale detector) ────────
         # Non-streaming calls return nothing until the full response is
@@ -7990,9 +7995,6 @@ class AIAgent:
             # ``request_client_holder["diag"]`` for closure access.
             _diag = self._stream_diag_init()
             request_client_holder["diag"] = _diag
-            from hermes_logging import perf_track
-            _perf = perf_track("llm_call", turn=self._api_call_count + 1, model=self.model)
-            _perf.__enter__()
             try:
                 stream = request_client_holder["client"].chat.completions.create(**stream_kwargs)
 
@@ -8182,7 +8184,7 @@ class AIAgent:
                     if hasattr(chunk, "usage") and chunk.usage:
                         usage_obj = chunk.usage
             finally:
-                _perf.__exit__(*sys.exc_info())
+                pass
 
             # Build mock response matching non-streaming shape
             full_content = "".join(content_parts) or None
@@ -8334,6 +8336,9 @@ class AIAgent:
 
             _max_stream_retries = int(os.getenv("HERMES_STREAM_RETRIES", 2))
 
+            from hermes_logging import perf_track
+            _perf = perf_track("llm_call", turn=self._api_call_count + 1, model=self.model)
+            _perf.__enter__()
             try:
                 for _stream_attempt in range(_max_stream_retries + 1):
                     # Check for interrupt before each retry attempt.  Without
@@ -8575,6 +8580,7 @@ class AIAgent:
                 result["error"] = e
                 return
             finally:
+                _perf.__exit__(*sys.exc_info())
                 request_client = request_client_holder.get("client")
                 if request_client is not None:
                     self._close_request_openai_client(request_client, reason="stream_request_complete")
@@ -10713,7 +10719,7 @@ class AIAgent:
             return self._dispatch_delegate_task(function_args)
         else:
             from hermes_logging import perf_track
-            with perf_track("tool_exec", tool=function_name, task_id=effective_task_id):
+            with perf_track("tool_exec", tool=function_name, tool_id=tool_call_id, task_id=effective_task_id):
                 return handle_function_call(
                     function_name, function_args, effective_task_id,
                     tool_call_id=tool_call_id,
@@ -11436,7 +11442,7 @@ class AIAgent:
                 _spinner_result = None
                 try:
                     from hermes_logging import perf_track
-                    with perf_track("tool_exec", tool=function_name, task_id=effective_task_id):
+                    with perf_track("tool_exec", tool=function_name, tool_id=tool_call.id, task_id=effective_task_id):
                         function_result = handle_function_call(
                             function_name, function_args, effective_task_id,
                             tool_call_id=tool_call.id,
@@ -11458,7 +11464,7 @@ class AIAgent:
             else:
                 try:
                     from hermes_logging import perf_track
-                    with perf_track("tool_exec", tool=function_name, task_id=effective_task_id):
+                    with perf_track("tool_exec", tool=function_name, tool_id=tool_call.id, task_id=effective_task_id):
                         function_result = handle_function_call(
                             function_name, function_args, effective_task_id,
                             tool_call_id=tool_call.id,
@@ -12139,8 +12145,8 @@ class AIAgent:
                     if len(messages) >= _orig_len:
                         break  # Cannot compress further
                     # Compression created a new session — clear the history
-                    # reference so _flush_messages_to_session_db writes ALL
-                    # compressed messages to the new session's SQLite, not
+                    # reference so _flush_messages_to_persistence writes ALL
+                    # compressed messages to the new session's primary store, not
                     # skipping them because conversation_history is still the
                     # pre-compression length.
                     conversation_history = None
@@ -13934,7 +13940,7 @@ class AIAgent:
                                     task_id=effective_task_id,
                                 )
                                 # Compression created a new session — clear history
-                                # so _flush_messages_to_session_db writes compressed
+                                # so _flush_messages_to_persistence writes compressed
                                 # messages to the new session, not skipping them.
                                 conversation_history = None
                                 if len(messages) < original_len or old_ctx > _reduced_ctx:
@@ -14067,7 +14073,7 @@ class AIAgent:
                                 task_id=effective_task_id,
                             )
                             # Compression created a new session — clear history
-                            # so _flush_messages_to_session_db writes compressed
+                            # so _flush_messages_to_persistence writes compressed
                             # messages to the new session, not skipping them.
                             conversation_history = None
     
@@ -14224,7 +14230,7 @@ class AIAgent:
                                 task_id=effective_task_id,
                             )
                             # Compression created a new session — clear history
-                            # so _flush_messages_to_session_db writes compressed
+                            # so _flush_messages_to_persistence writes compressed
                             # messages to the new session, not skipping them.
                             conversation_history = None
     
@@ -14995,7 +15001,7 @@ class AIAgent:
                                 task_id=effective_task_id,
                             )
                             # Compression created a new session — clear history so
-                            # _flush_messages_to_session_db writes compressed messages
+                            # _flush_messages_to_persistence writes compressed messages
                             # to the new session (see preflight compression comment).
                             conversation_history = None
                         

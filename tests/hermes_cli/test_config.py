@@ -71,6 +71,13 @@ class TestLoadConfigDefaults:
             assert config["terminal"]["backend"] == "local"
             assert config["display"]["interim_assistant_messages"] is True
 
+    def test_sessions_storage_defaults_exist(self):
+        storage = DEFAULT_CONFIG["sessions"]["storage"]
+
+        assert storage["backend"] == "sqlite"
+        assert storage["transcript_mirror"] == "jsonl"
+        assert storage["prefer_longer_transcript_on_load"] is True
+
     def test_legacy_root_level_max_turns_migrates_to_agent_config(self, tmp_path):
         with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
             config_path = tmp_path / "config.yaml"
