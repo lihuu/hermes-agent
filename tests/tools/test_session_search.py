@@ -311,21 +311,17 @@ class TestRecentSessionListing:
 class TestSessionSearch:
     def test_no_db_lazily_opens_default_session_db(self, monkeypatch):
         from unittest.mock import MagicMock
+        import agent.persistence.factory as factory_module
         from tools.session_search_tool import session_search
 
         mock_db = MagicMock()
         mock_db.search_messages.return_value = []
 
-        class FakeSessionDB:
-            def __new__(cls):
-                return mock_db
-
-        import types
-        import sys
-
-        fake_state = types.ModuleType("hermes_state")
-        fake_state.SessionDB = FakeSessionDB
-        monkeypatch.setitem(sys.modules, "hermes_state", fake_state)
+        monkeypatch.setattr(
+            factory_module,
+            "create_configured_session_store",
+            lambda: mock_db,
+        )
 
         result = json.loads(session_search(query="test"))
         assert result["success"] is True

@@ -61,3 +61,44 @@ def test_oneshot_session_db_uses_configured_session_store(monkeypatch):
     monkeypatch.setattr(hermes_state, "SessionDB", fail_if_legacy_sessiondb_used)
 
     assert oneshot._create_session_db_for_oneshot() is fake_store
+
+
+def test_goal_manager_db_uses_configured_session_store(monkeypatch, tmp_path):
+    import hermes_constants
+    import hermes_state
+    from hermes_cli import goals
+    import agent.persistence.factory as factory_module
+
+    fake_store = object()
+
+    def fail_if_legacy_sessiondb_used(*args, **kwargs):
+        raise AssertionError("legacy SessionDB import should not be used here")
+
+    goals._DB_CACHE.clear()
+    monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(factory_module, "create_configured_session_store", lambda: fake_store)
+    monkeypatch.setattr(hermes_state, "SessionDB", fail_if_legacy_sessiondb_used)
+
+    assert goals._get_session_db() is fake_store
+
+
+def test_session_search_uses_configured_session_store(monkeypatch):
+    import hermes_state
+    from tools.session_search_tool import session_search
+    import agent.persistence.factory as factory_module
+
+    class FakeStore:
+        def list_sessions_rich(self, **kwargs):
+            return []
+
+    fake_store = FakeStore()
+
+    def fail_if_legacy_sessiondb_used(*args, **kwargs):
+        raise AssertionError("legacy SessionDB import should not be used here")
+
+    monkeypatch.setattr(factory_module, "create_configured_session_store", lambda: fake_store)
+    monkeypatch.setattr(hermes_state, "SessionDB", fail_if_legacy_sessiondb_used)
+
+    result = session_search(query="", limit=3)
+
+    assert '"success": true' in result
