@@ -2505,9 +2505,9 @@ class AIAgent:
         if self._session_db is not None:
             return self._session_db
         try:
-            from hermes_state import SessionDB
+            from agent.persistence.sqlite_session_store import SQLiteSessionStore
 
-            self._session_db = SessionDB()
+            self._session_db = SQLiteSessionStore()
             return self._session_db
         except Exception as exc:
             logger.debug("SessionDB unavailable for recall", exc_info=True)

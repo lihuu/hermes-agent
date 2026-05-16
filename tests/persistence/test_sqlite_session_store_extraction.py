@@ -1,0 +1,63 @@
+from types import SimpleNamespace
+
+
+def test_sessiondb_is_a_compatibility_facade_over_sqlite_session_store():
+    from hermes_state import SessionDB
+    from agent.persistence.sqlite_session_store import SQLiteSessionStore
+
+    assert issubclass(SessionDB, SQLiteSessionStore)
+
+
+def test_get_session_db_for_recall_uses_sqlite_session_store(monkeypatch):
+    import hermes_state
+    from run_agent import AIAgent
+    import agent.persistence.sqlite_session_store as sqlite_store_module
+
+    class FakeSQLiteSessionStore:
+        def __init__(self):
+            self.marker = "sqlite-store"
+
+    def fail_if_legacy_sessiondb_used(*args, **kwargs):
+        raise AssertionError("legacy SessionDB import should not be used here")
+
+    monkeypatch.setattr(sqlite_store_module, "SQLiteSessionStore", FakeSQLiteSessionStore)
+    monkeypatch.setattr(hermes_state, "SessionDB", fail_if_legacy_sessiondb_used)
+
+    agent = SimpleNamespace(_session_db=None)
+
+    db = AIAgent._get_session_db_for_recall(agent)
+
+    assert isinstance(db, FakeSQLiteSessionStore)
+    assert agent._session_db is db
+
+
+def test_mcp_serve_get_session_db_uses_configured_session_store(monkeypatch):
+    import hermes_state
+    import mcp_serve
+    import agent.persistence.factory as factory_module
+
+    fake_store = object()
+
+    def fail_if_legacy_sessiondb_used(*args, **kwargs):
+        raise AssertionError("legacy SessionDB import should not be used here")
+
+    monkeypatch.setattr(factory_module, "create_configured_session_store", lambda: fake_store)
+    monkeypatch.setattr(hermes_state, "SessionDB", fail_if_legacy_sessiondb_used)
+
+    assert mcp_serve._get_session_db() is fake_store
+
+
+def test_oneshot_session_db_uses_configured_session_store(monkeypatch):
+    import hermes_state
+    from hermes_cli import oneshot
+    import agent.persistence.factory as factory_module
+
+    fake_store = object()
+
+    def fail_if_legacy_sessiondb_used(*args, **kwargs):
+        raise AssertionError("legacy SessionDB import should not be used here")
+
+    monkeypatch.setattr(factory_module, "create_configured_session_store", lambda: fake_store)
+    monkeypatch.setattr(hermes_state, "SessionDB", fail_if_legacy_sessiondb_used)
+
+    assert oneshot._create_session_db_for_oneshot() is fake_store
