@@ -71,3 +71,7 @@ result
 website/static/api/skills-index.json
 models-dev-upstream/
 st
+*.bak
+.ai/
+GEMINI.md
+

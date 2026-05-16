@@ -29,7 +29,7 @@ SID_REGEX_ALT = re.compile(r' (?:INFO|DEBUG|WARNING|ERROR) \[(?P<sid>.*?)\] ')
 
 def parse_logs(log_path: Path):
     sessions = defaultdict(list)
-    eager_points = defaultdict(dict) # session -> {tool_name: start_ts}
+    eager_points = defaultdict(dict) # session -> {tool_id: start_ts}
     
     if not log_path.exists():
         print(f"Error: Log file not found at {log_path}", file=sys.stderr)
@@ -45,28 +45,31 @@ def parse_logs(log_path: Path):
             
             if sid_match:
                 sid = sid_match.group('sid')
-                if sid != "PERF" and sid != "PERF_EAGER":
+                if sid not in ("PERF", "PERF_EAGER", "SSL_TRACE"):
                     current_sid = sid
             
             # 2. Extract Normal PERF
             match = PERF_REGEX.search(line)
             if match:
                 data = match.groupdict()
+                tool_id_match = re.search(r'tool_id="(?P<tid>.*?)"', line)
+                tool_match = re.search(r'tool="(?P<tool>.*?)"', line)
+                
                 sessions[current_sid].append({
                     'step': data['step'],
                     'start': float(data['start']),
                     'end': float(data['end']),
                     'dur': int(data['dur']),
-                    'tool': line.split('tool="')[1].split('"')[0] if 'tool="' in line else None
+                    'tool': tool_match.group('tool') if tool_match else None,
+                    'tool_id': tool_id_match.group('tid') if tool_id_match else None
                 })
             
             # 3. Extract Eager PERF
             e_match = EAGER_REGEX.search(line)
             if e_match:
                 e_data = e_match.groupdict()
-                # Store the first time we see this tool in this session
-                if e_data['tool'] not in eager_points[current_sid]:
-                    eager_points[current_sid][e_data['tool']] = float(e_data['start'])
+                # Store by tool_id for precise matching
+                eager_points[current_sid][e_data['tid']] = float(e_data['start'])
                     
     return sessions, eager_points
 
@@ -84,16 +87,23 @@ def print_simulated_report(sid: str, steps: List[Dict[str, Any]], eager: Dict[st
     total_saving = 0
     
     for s in steps:
-        if s['step'] == 'tool_exec' and s['tool'] in eager:
-            real_start = s['start']
-            eager_start = eager[s['tool']]
-            saving = int((real_start - eager_start) * 1000)
+        if s['step'] == 'tool_exec':
+            tid = s.get('tool_id')
+            tool_name = s.get('tool') or "unknown_tool"
             
-            if saving > 0:
-                total_saving += saving
-                print(f"{s['tool']:<25} | {real_start - first_start:10.3f}s | {eager_start - first_start:10.3f}s | {saving:>8}ms ✅")
+            if tid and tid in eager:
+                real_start = s['start']
+                eager_start = eager[tid]
+                saving = int((real_start - eager_start) * 1000)
+                
+                if saving > 0:
+                    total_saving += saving
+                    print(f"{tool_name:<25} | {real_start - first_start:10.3f}s | {eager_start - first_start:10.3f}s | {saving:>8}ms ✅")
+                else:
+                    print(f"{tool_name:<25} | {real_start - first_start:10.3f}s | N/A (Late)   | {'-':>8}")
             else:
-                print(f"{s['tool']:<25} | {real_start - first_start:10.3f}s | N/A (Late)   | {'-':>8}")
+                 # Tool exec present but no eager trigger found
+                 print(f"{tool_name:<25} | {s['start'] - first_start:10.3f}s | No Eager Trg | {'-':>8}")
     
     print("-" * 75)
     print(f"Total Theoretical Wall-Clock Saving: {total_saving}ms")
@@ -111,7 +121,7 @@ if __name__ == "__main__":
         print_simulated_report(args.session_id, sessions.get(args.session_id, []), eager_points.get(args.session_id, {}))
     else:
         # Show last session
-        sids = sorted(sessions.keys())
-        if sids:
-            last_sid = sids[-1]
+        real_sids = [sid for sid in sessions.keys() if sid != "unknown"]
+        if real_sids:
+            last_sid = sorted(real_sids, key=lambda k: sessions[k][-1]['end'])[-1]
             print_simulated_report(last_sid, sessions[last_sid], eager_points.get(last_sid, {}))

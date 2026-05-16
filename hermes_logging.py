@@ -25,8 +25,8 @@ Session context:
 
 import logging
 import os
-import threading
 import time
+from contextvars import ContextVar
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional, Sequence
@@ -38,8 +38,10 @@ from hermes_constants import get_config_path, get_hermes_home
 # unless ``force=True``.
 _logging_initialized = False
 
-# Thread-local storage for per-conversation session context.
-_session_context = threading.local()
+# Context-local storage for per-conversation session context.
+# Replaces threading.local() so the ID correctly propagates across asyncio
+# tasks and to_thread() worker threads.
+_session_id_var: ContextVar[Optional[str]] = ContextVar("hermes_session_id", default=None)
 
 # Default log format — includes timestamp, level, optional session tag,
 # logger name, and message.  The ``%(session_tag)s`` field is guaranteed to
@@ -71,22 +73,22 @@ _NOISY_LOGGERS = (
 # ---------------------------------------------------------------------------
 
 def set_session_context(session_id: str) -> None:
-    """Set the session ID for the current thread.
+    """Set the session ID for the current context.
 
-    All subsequent log records on this thread will include ``[session_id]``
+    All subsequent log records in this task/thread will include ``[session_id]``
     in the formatted output.  Call at the start of ``run_conversation()``.
     """
-    _session_context.session_id = session_id
+    _session_id_var.set(session_id)
 
 
 def get_session_context() -> Optional[str]:
-    """Get the session ID for the current thread."""
-    return getattr(_session_context, "session_id", None)
+    """Get the session ID for the current context."""
+    return _session_id_var.get()
 
 
 def clear_session_context() -> None:
-    """Clear the session ID for the current thread."""
-    _session_context.session_id = None
+    """Clear the session ID for the current context."""
+    _session_id_var.set(None)
 
 
 class perf_track:
@@ -141,7 +143,7 @@ def _install_session_record_factory() -> None:
 
     def _session_record_factory(*args, **kwargs):
         record = current_factory(*args, **kwargs)
-        sid = getattr(_session_context, "session_id", None)
+        sid = _session_id_var.get()
         record.session_tag = f" [{sid}]" if sid else ""  # type: ignore[attr-defined]
         return record
 

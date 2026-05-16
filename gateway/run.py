@@ -6982,6 +6982,15 @@ class GatewayRunner:
         session_entry = self.session_store.get_or_create_session(source)
         session_key = session_entry.session_key
         self._cache_session_source(session_key, source)
+
+        # Tag all logs from this point forward with the session ID.
+        # Uses ContextVar (via hermes_logging) so concurrent gateway tasks
+        # are isolated and tags propagate to worker threads.
+        try:
+            from hermes_logging import set_session_context
+            set_session_context(session_entry.session_id)
+        except Exception:
+            pass
         if self._is_telegram_topic_lane(source):
             try:
                 binding = self._session_db.get_telegram_topic_binding(

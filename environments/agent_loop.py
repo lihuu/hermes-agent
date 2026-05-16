@@ -408,7 +408,8 @@ class HermesAgentLoop:
                                     loop = asyncio.get_running_loop()
                                     # Capture current tool_name/args for the lambda
                                     _tn, _ta, _tid = tool_name, args, self.task_id
-                                    with perf_track("tool_exec", tool=tool_name, task_id=self.task_id):
+                                    _tc_id = tc.get("id") if isinstance(tc, dict) else tc.id
+                                    with perf_track("tool_exec", tool=tool_name, tool_id=_tc_id, task_id=self.task_id):
                                         tool_result = await loop.run_in_executor(
                                             _tool_executor,
                                             lambda: handle_function_call(

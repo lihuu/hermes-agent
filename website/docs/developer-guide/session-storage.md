@@ -26,6 +26,31 @@ Key design decisions:
 - **Source tagging** (`cli`, `telegram`, `discord`, etc.) for platform filtering
 - Batch runner and RL trajectories are NOT stored here (separate systems)
 
+## Business semantics vs. SQLite implementation details
+
+When evaluating persistence, it is important to separate the business requirements from the SQLite-specific implementation details.
+
+The business requirements Hermes needs are:
+- durable session metadata
+- full message-history replay
+- session/session-lineage relationships
+- lookup by session ID, title, prefix, and source
+- searchable history
+- atomic rewrite paths for `/retry`, `/undo`, and `/compress`
+- cleanup, pruning, and recovery behavior
+
+SQLite currently provides one concrete way to implement those requirements, but many pieces in the codebase are implementation-specific rather than product requirements:
+- `PRAGMA journal_mode=WAL` and checkpoint handling
+- `sqlite3.Row` and other sqlite-driver behaviors
+- `AUTOINCREMENT`
+- `PRAGMA table_info` / `PRAGMA foreign_key_list`
+- FTS5 tables, trigram search, and triggers
+- declarative schema reconciliation and table-rebuild migrations
+- the legacy JSONL compatibility path used during the transition to SQLite
+
+There is also no true pluggable storage abstraction today. `SessionStore` is an orchestration layer, but it directly instantiates `SessionDB`, and `SessionDB` is a concrete SQLite implementation. That means a future storage swap is not just a driver change; it would require reworking the storage boundary, search layer, migration strategy, and legacy compatibility path.
+
+As a result, SQLite is the lowest-risk choice for the current product shape. If Hermes ever needs centralized storage, the safer path is to add an export/sync layer on top of the existing local store rather than replace the primary session store outright.
 
 ## SQLite Schema
 
