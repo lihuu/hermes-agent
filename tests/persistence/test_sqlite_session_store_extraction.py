@@ -1,11 +1,19 @@
 from types import SimpleNamespace
 
 
-def test_sessiondb_is_a_compatibility_facade_over_sqlite_session_store():
+def test_sessiondb_is_a_composition_facade_over_sqlite_session_store(tmp_path):
     from hermes_state import SessionDB
     from agent.persistence.sqlite_session_store import SQLiteSessionStore
 
-    assert issubclass(SessionDB, SQLiteSessionStore)
+
+    assert not issubclass(SessionDB, SQLiteSessionStore)
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    try:
+        assert isinstance(db._store, SQLiteSessionStore)
+        assert db.get_session("missing") is None
+    finally:
+        db.close()
 
 
 def test_get_session_db_for_recall_uses_sqlite_session_store(monkeypatch):
