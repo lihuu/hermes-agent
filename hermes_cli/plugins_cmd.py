@@ -708,39 +708,64 @@ def _plugin_exists(name: str) -> bool:
 
 
 def _discover_all_plugins() -> list:
-    """Return a list of (name, version, description, source, dir_path) for
+    """Return a list of (key, version, description, source, dir_path) for
     every plugin the loader can see — user + bundled + project.
 
-    Matches the ordering/dedup of ``PluginManager.discover_and_load``:
-    bundled first, then user, then project; user overrides bundled on
-    name collision.
+    Unlike the old top-level-only scan, this recurses into nested plugin
+    namespaces so bundled category plugins like ``observability/langfuse``
+    show up in ``hermes plugins list``.
     """
     try:
         import yaml
     except ImportError:
         yaml = None
 
-    seen: dict = {}  # name -> (name, version, description, source, path)
+    def iter_plugin_dirs(base: Path, *, source: str):
+        """Yield plugin directories with manifests under *base*.
 
-    # Bundled (<repo>/plugins/<name>/), excluding memory/ and context_engine/
+        Bundled plugins skip category roots handled by other discovery
+        systems, mirroring ``PluginManager.discover_and_load``.
+        """
+        if not base.is_dir():
+            return
+        skip_top_level = {"memory", "context_engine", "model-providers"} if source == "bundled" else set()
+        for path in sorted(base.rglob("plugin.yaml")) + sorted(base.rglob("plugin.yml")):
+            try:
+                plugin_dir = path.parent
+                rel = plugin_dir.relative_to(base)
+            except Exception:
+                continue
+            if not rel.parts:
+                continue
+            if source == "bundled" and rel.parts[0] in skip_top_level:
+                continue
+            # Keep only manifests directly under a plugin directory.
+            # For nested plugins this means ``category/plugin.yaml`` or
+            # ``category/name/plugin.yaml`` — exactly what the loader uses.
+            yield plugin_dir
+
+    seen: dict = {}  # key -> (key, version, description, source, path)
+
+    # Bundled (<repo>/plugins/<name>/), plus nested category plugins.
     from hermes_cli.plugins import get_bundled_plugins_dir
     repo_plugins = get_bundled_plugins_dir()
     for base, source in ((repo_plugins, "bundled"), (_plugins_dir(), "user")):
-        if not base.is_dir():
-            continue
-        for d in sorted(base.iterdir()):
-            if not d.is_dir():
-                continue
-            if source == "bundled" and d.name in {"memory", "context_engine"}:
-                continue
+        for d in iter_plugin_dirs(base, source=source):
             manifest_file = d / "plugin.yaml"
             if not manifest_file.exists():
                 manifest_file = d / "plugin.yml"
             if not manifest_file.exists():
                 continue
+
             name = d.name
             version = ""
             description = ""
+            key = d.name
+            try:
+                rel = d.relative_to(base)
+                key = "/".join(rel.parts)
+            except Exception:
+                pass
             if yaml:
                 try:
                     with open(manifest_file, encoding="utf-8") as f:
@@ -748,15 +773,16 @@ def _discover_all_plugins() -> list:
                     name = manifest.get("name", d.name)
                     version = manifest.get("version", "")
                     description = manifest.get("description", "")
+                    key = manifest.get("key", key) or key
                 except Exception:
                     pass
-            # User plugins override bundled on name collision.
-            if name in seen and source == "bundled":
+            # User plugins override bundled on key collision.
+            if key in seen and source == "bundled":
                 continue
             src_label = source
             if source == "user" and (d / ".git").exists():
                 src_label = "git"
-            seen[name] = (name, version, description, src_label, d)
+            seen[key] = (key, version, description, src_label, d)
     return list(seen.values())
 
 

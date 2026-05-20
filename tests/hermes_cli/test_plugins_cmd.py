@@ -368,32 +368,56 @@ class TestCmdList:
     """Test the list command."""
 
     @patch("hermes_cli.plugins_cmd._plugins_dir")
-    def test_list_empty_plugins_dir(self, mock_plugins_dir):
+    @patch("hermes_cli.plugins.get_bundled_plugins_dir")
+    def test_list_empty_plugins_dir(self, mock_bundled_dir, mock_plugins_dir, tmp_path):
         from hermes_cli.plugins_cmd import cmd_list
 
-        mock_plugins_dir_val = MagicMock()
-        mock_plugins_dir_val.iterdir.return_value = []
-        mock_plugins_dir.return_value = mock_plugins_dir_val
+        bundled = tmp_path / "bundled"
+        user = tmp_path / ".hermes" / "plugins"
+        bundled.mkdir()
+        user.mkdir(parents=True)
+        mock_bundled_dir.return_value = bundled
+        mock_plugins_dir.return_value = user
 
         cmd_list()
 
     @patch("hermes_cli.plugins_cmd._plugins_dir")
-    @patch("hermes_cli.plugins_cmd._read_manifest")
-    def test_list_with_plugins(self, mock_read_manifest, mock_plugins_dir):
+    @patch("hermes_cli.plugins.get_bundled_plugins_dir")
+    def test_list_with_plugins(self, mock_bundled_dir, mock_plugins_dir, tmp_path):
         from hermes_cli.plugins_cmd import cmd_list
 
-        mock_plugins_dir_val = MagicMock()
-        mock_plugin_dir = MagicMock()
-        mock_plugin_dir.name = "test-plugin"
-        mock_plugin_dir.is_dir.return_value = True
-        mock_plugin_dir.__truediv__ = lambda self, x: MagicMock(
-            exists=MagicMock(return_value=False)
+        bundled = tmp_path / "bundled"
+        user = tmp_path / ".hermes" / "plugins"
+        plugin_dir = bundled / "observability" / "langfuse"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "plugin.yaml").write_text(
+            "name: langfuse\nversion: 1.0.0\ndescription: test\n"
         )
-        mock_plugins_dir_val.iterdir.return_value = [mock_plugin_dir]
-        mock_plugins_dir.return_value = mock_plugins_dir_val
-        mock_read_manifest.return_value = {"name": "test-plugin", "version": "1.0.0"}
+        user.mkdir(parents=True)
+        mock_bundled_dir.return_value = bundled
+        mock_plugins_dir.return_value = user
 
         cmd_list()
+
+    @patch("hermes_cli.plugins_cmd._plugins_dir")
+    @patch("hermes_cli.plugins.get_bundled_plugins_dir")
+    def test_discover_all_plugins_includes_nested_bundled_plugin(self, mock_bundled_dir, mock_plugins_dir, tmp_path):
+        from hermes_cli.plugins_cmd import _discover_all_plugins
+
+        bundled = tmp_path / "bundled"
+        user = tmp_path / ".hermes" / "plugins"
+        plugin_dir = bundled / "observability" / "langfuse"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "plugin.yaml").write_text(
+            "name: langfuse\nversion: 1.0.0\ndescription: test\n"
+        )
+        user.mkdir(parents=True)
+        mock_bundled_dir.return_value = bundled
+        mock_plugins_dir.return_value = user
+
+        names = [name for name, *_ in _discover_all_plugins()]
+
+        assert "observability/langfuse" in names
 
 
 # ── _copy_example_files tests ─────────────────────────────────────────────────

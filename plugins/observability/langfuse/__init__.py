@@ -22,12 +22,14 @@ Optional env vars:
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
 import re
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
@@ -80,6 +82,73 @@ def _debug(message: str) -> None:
         logger.info("Langfuse tracing: %s", message)
 
 
+_SENSITIVE_KEYS = {
+    "api_key",
+    "apikey",
+    "authorization",
+    "auth",
+    "bearer",
+    "cookie",
+    "client_secret",
+    "credential",
+    "credentials",
+    "password",
+    "private_key",
+    "refresh_token",
+    "secret",
+    "token",
+}
+
+
+def _mask_sensitive_data(data: Any, **_: Any) -> Any:
+    """Best-effort masking function for Langfuse SDK payloads.
+
+    Langfuse applies this to inputs, outputs, and metadata before data is sent
+    to the server. We keep the structure intact and only redact obviously
+    sensitive field names.
+    """
+    if isinstance(data, dict):
+        masked: dict[str, Any] = {}
+        for key, value in data.items():
+            key_name = str(key).strip().lower()
+            if key_name in _SENSITIVE_KEYS or any(part in key_name for part in _SENSITIVE_KEYS):
+                masked[key] = "[REDACTED]"
+            else:
+                masked[key] = _mask_sensitive_data(value)
+        return masked
+    if isinstance(data, list):
+        return [_mask_sensitive_data(item) for item in data]
+    if isinstance(data, tuple):
+        return tuple(_mask_sensitive_data(item) for item in data)
+    if isinstance(data, set):
+        return [_mask_sensitive_data(item) for item in data]
+    return data
+
+
+def _supports_callable_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except Exception:
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return name in sig.parameters
+
+
+def _propagate_attributes_context(**kwargs: Any):
+    if propagate_attributes is None:
+        return nullcontext()
+    if _supports_callable_kwarg(propagate_attributes, "session_id"):
+        kwargs = {k: v for k, v in kwargs.items() if v is not None and _supports_callable_kwarg(propagate_attributes, k)}
+    else:
+        kwargs = {}
+    try:
+        return propagate_attributes(**kwargs)
+    except Exception:
+        return nullcontext()
+
+
 # Sentinel: "_get_langfuse() has tried and failed". Lets us short-circuit
 # every subsequent hook call without re-checking env vars or re-attempting
 # SDK init. Cleared by reset_cache_for_tests().
@@ -102,12 +171,26 @@ def _get_langfuse() -> Optional[Langfuse]:
         return _LANGFUSE_CLIENT
 
     if Langfuse is None:
+        logger.warning(
+            "Langfuse SDK not installed — hooks will no-op. "
+            "Install with: pip install langfuse"
+        )
         _LANGFUSE_CLIENT = _INIT_FAILED
         return None
 
     public_key = _env("HERMES_LANGFUSE_PUBLIC_KEY") or _env("LANGFUSE_PUBLIC_KEY")
     secret_key = _env("HERMES_LANGFUSE_SECRET_KEY") or _env("LANGFUSE_SECRET_KEY")
     if not (public_key and secret_key):
+        missing = []
+        if not public_key:
+            missing.append("HERMES_LANGFUSE_PUBLIC_KEY or LANGFUSE_PUBLIC_KEY")
+        if not secret_key:
+            missing.append("HERMES_LANGFUSE_SECRET_KEY or LANGFUSE_SECRET_KEY")
+        logger.warning(
+            "Langfuse credentials not set — hooks will no-op. Missing: %s. "
+            "Set them in ~/.hermes/.env or via 'hermes tools'.",
+            ", ".join(missing),
+        )
         _LANGFUSE_CLIENT = _INIT_FAILED
         return None
 
@@ -130,6 +213,9 @@ def _get_langfuse() -> Optional[Langfuse]:
             kwargs["sample_rate"] = float(sample_rate)
         except ValueError:
             logger.warning("Invalid HERMES_LANGFUSE_SAMPLE_RATE=%r", sample_rate)
+
+    if _supports_callable_kwarg(Langfuse, "mask"):
+        kwargs["mask"] = _mask_sensitive_data
 
     try:
         _LANGFUSE_CLIENT = Langfuse(**kwargs)
@@ -442,10 +528,23 @@ def _usage_and_cost(response: Any, *, provider: str, api_mode: str, model: str, 
     return usage_details, cost_details
 
 
-def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform: str, provider: str, model: str,
-                      api_mode: str, messages: Any, client: Langfuse) -> TraceState:
+def _start_root_trace(
+    task_key: str,
+    *,
+    task_id: str,
+    session_id: str,
+    sender_id: str,
+    platform: str,
+    provider: str,
+    model: str,
+    api_mode: str,
+    messages: Any,
+    client: Langfuse,
+) -> TraceState:
     trace_id = client.create_trace_id(seed=f"{session_id or 'sessionless'}::{task_id or task_key}")
     trace_input = _extract_last_user_message(messages)
+    surface = (platform or "cli").strip() or "cli"
+    trace_name = f"Hermes {surface} turn"
     metadata = {
         "source": "hermes",
         "task_id": task_id,
@@ -460,36 +559,18 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
     if session_id:
         trace_ctx["session_id"] = session_id
 
-    if propagate_attributes is not None:
-        try:
-            with propagate_attributes(
-                session_id=session_id or task_key,
-                trace_name="Hermes turn",
-                tags=["hermes", "langfuse"],
-            ):
-                root_ctx = client.start_as_current_observation(
-                    trace_context=trace_ctx,
-                    name="Hermes turn",
-                    as_type="chain",
-                    input=trace_input,
-                    metadata=metadata,
-                    end_on_exit=False,
-                )
-                root_span = root_ctx.__enter__()
-        except Exception:
-            root_ctx = client.start_as_current_observation(
-                trace_context=trace_ctx,
-                name="Hermes turn",
-                as_type="chain",
-                input=trace_input,
-                metadata=metadata,
-                end_on_exit=False,
-            )
-            root_span = root_ctx.__enter__()
-    else:
+    propagate_kwargs: Dict[str, Any] = {
+        "session_id": session_id or task_key,
+        "trace_name": trace_name,
+        "tags": ["hermes", "langfuse", f"surface:{surface}"],
+    }
+    if sender_id:
+        propagate_kwargs["user_id"] = sender_id
+
+    with _propagate_attributes_context(**propagate_kwargs):
         root_ctx = client.start_as_current_observation(
             trace_context=trace_ctx,
-            name="Hermes turn",
+            name=trace_name,
             as_type="chain",
             input=trace_input,
             metadata=metadata,
@@ -589,7 +670,7 @@ def _request_key(api_call_count: Any) -> str:
 def on_pre_llm_call(*, task_id: str = "", session_id: str = "", platform: str = "", model: str = "",
                     provider: str = "", base_url: str = "", api_mode: str = "",
                     api_call_count: int = 0, messages: Any = None, turn_type: str = "user",
-                    conversation_history: Any = None, user_message: Any = None, **_: Any) -> None:
+                    conversation_history: Any = None, user_message: Any = None, sender_id: str = "", **_: Any) -> None:
     # Older Hermes branches used pre_llm_call for request-scoped tracing and
     # passed the actual API messages. Current Hermes also has a turn-scoped
     # pre_llm_call used for context injection; tracing that hook creates an
@@ -615,6 +696,7 @@ def on_pre_llm_call(*, task_id: str = "", session_id: str = "", platform: str = 
                 task_key,
                 task_id=task_id,
                 session_id=session_id,
+                sender_id=sender_id,
                 platform=platform,
                 provider=provider,
                 model=model,
@@ -643,6 +725,7 @@ def on_pre_llm_request(
     approx_input_tokens: int = 0,
     request_char_count: int = 0,
     max_tokens: Any = None,
+    sender_id: str = "",
     **_: Any,
 ) -> None:
     client = _get_langfuse()
@@ -659,6 +742,7 @@ def on_pre_llm_request(
                 task_key,
                 task_id=task_id,
                 session_id=session_id,
+                sender_id=sender_id,
                 platform=platform,
                 provider=provider,
                 model=model,

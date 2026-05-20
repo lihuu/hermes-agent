@@ -168,3 +168,123 @@ class TestHooksInert:
         mod.on_post_llm_call(task_id="t", session_id="s", api_call_count=1)
         mod.on_pre_tool_call(tool_name="read_file", args={}, task_id="t", session_id="s")
         mod.on_post_tool_call(tool_name="read_file", args={}, result="ok", task_id="t", session_id="s")
+
+
+# ---------------------------------------------------------------------------
+# Best-practice tracing behavior: user/session propagation and masking.
+# ---------------------------------------------------------------------------
+
+class TestTracingBestPractices:
+    def test_root_trace_propagates_user_and_session(self, monkeypatch):
+        import importlib
+        mod = importlib.import_module("plugins.observability.langfuse")
+
+        prop_calls = []
+
+        class FakeObservation:
+            def __init__(self, *, kwargs):
+                self.kwargs = kwargs
+                self.trace_io = {}
+                self.updated = None
+                self.ended = False
+                self.children = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def set_trace_io(self, **kwargs):
+                self.trace_io.update(kwargs)
+
+            def update(self, **kwargs):
+                self.updated = kwargs
+
+            def end(self):
+                self.ended = True
+
+            def start_observation(self, **kwargs):
+                self.children.append(kwargs)
+                return FakeObservation(kwargs=kwargs)
+
+        class FakeCtx:
+            def __init__(self, kwargs):
+                self.kwargs = kwargs
+                self.obs = FakeObservation(kwargs=kwargs)
+
+            def __enter__(self):
+                return self.obs
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class FakeClient:
+            def create_trace_id(self, seed):
+                return f"trace::{seed}"
+
+            def start_as_current_observation(self, **kwargs):
+                return FakeCtx(kwargs)
+
+            def flush(self):
+                pass
+
+        def fake_propagate_attributes(*, session_id=None, trace_name=None, tags=None, user_id=None):
+            prop_calls.append({
+                "session_id": session_id,
+                "trace_name": trace_name,
+                "tags": tags,
+                "user_id": user_id,
+            })
+
+            class _Ctx:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+            return _Ctx()
+
+        monkeypatch.setattr(mod, "propagate_attributes", fake_propagate_attributes)
+
+        state = mod._start_root_trace(
+            "task-1",
+            task_id="task-1",
+            session_id="sess-1",
+            sender_id="user-42",
+            platform="telegram",
+            provider="openai",
+            model="gpt-4o",
+            api_mode="chat_completions",
+            messages=[
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hello"},
+            ],
+            client=FakeClient(),
+        )
+
+        assert prop_calls == [{
+            "session_id": "sess-1",
+            "trace_name": "Hermes telegram turn",
+            "tags": ["hermes", "langfuse", "surface:telegram"],
+            "user_id": "user-42",
+        }]
+        assert state.root_span.kwargs["name"] == "Hermes telegram turn"
+        assert state.root_span.kwargs["trace_context"]["session_id"] == "sess-1"
+        assert state.root_span.trace_io["input"] == {"role": "user", "content": "hello"}
+
+    def test_masking_redacts_sensitive_dict_fields(self):
+        import importlib
+        mod = importlib.import_module("plugins.observability.langfuse")
+
+        masked = mod._mask_sensitive_data({
+            "token": "abc",
+            "nested": {"password": "secret", "ok": "value"},
+            "items": [{"api_key": "k"}, {"safe": True}],
+        })
+
+        assert masked["token"] == "[REDACTED]"
+        assert masked["nested"]["password"] == "[REDACTED]"
+        assert masked["nested"]["ok"] == "value"
+        assert masked["items"][0]["api_key"] == "[REDACTED]"
