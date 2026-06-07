@@ -17,6 +17,7 @@ Key design decisions:
 """
 
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -96,6 +97,10 @@ class SessionDB:
     Thread-safe for the common gateway pattern (multiple reader threads,
     single writer via WAL mode).
 
+    **Postgres support**: set ``HERMES_DATABASE_URL`` to a PostgreSQL
+    connection string (e.g. ``postgresql://localhost/hermes``) to use
+    the Postgres backend instead of SQLite.
+
     For alternative backends, instantiate directly with a pre-built backend::
 
         from session_storage.base import SessionDBBackend
@@ -110,6 +115,23 @@ class SessionDB:
         self.db_path = db_path or DEFAULT_DB_PATH
         self.read_only = read_only
         self._backend: Optional[SessionDBBackend] = None
+
+        # --- Postgres mode via environment variable ---
+        db_url = os.environ.get("HERMES_DATABASE_URL", "").strip()
+        if db_url and db_url.startswith("postgresql"):
+            try:
+                import psycopg
+                from session_storage.postgres_backend import PostgresBackend
+                conn = psycopg.connect(db_url)
+                backend = PostgresBackend(conn, db_path=self.db_path)
+                backend.init_schema()
+                self._backend = backend
+                logger.info("SessionDB: using Postgres backend (%s)", db_url.split("@")[-1] if "@" in db_url else db_url)
+                return
+            except Exception as exc:
+                _set_last_init_error(f"Postgres connection failed: {exc}")
+                logger.warning("Postgres connection failed (%s), falling back to SQLite", exc)
+                # Fall through to SQLite
 
         try:
             if read_only:
