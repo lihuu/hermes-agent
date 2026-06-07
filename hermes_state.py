@@ -88,18 +88,17 @@ def format_session_db_unavailable(prefix: str = "Session database not available"
 
 class SessionDB:
     """
-    Session storage with FTS5 search.
+    Session storage with pluggable backends.
 
-    This is the public API class. It creates a SQLite connection on
-    construction (patchable via ``hermes_state.sqlite3.connect``) and
-    delegates all operations to a :class:`SQLiteBackend` instance.
+    This is the public API class. It delegates all operations to a
+    :class:`SessionDBBackend` instance (SQLite by default).
 
-    Thread-safe for the common gateway pattern (multiple reader threads,
-    single writer via WAL mode).
+    **Backend selection** via ``HERMES_DATABASE_URL``:
 
-    **Postgres support**: set ``HERMES_DATABASE_URL`` to a PostgreSQL
-    connection string (e.g. ``postgresql://localhost/hermes``) to use
-    the Postgres backend instead of SQLite.
+    - ``sqlite:///path/to/state.db``  — SQLite (explicit path)
+    - ``sqlite:///:memory:``          — SQLite in-memory
+    - ``postgresql://host/db``        — PostgreSQL
+    - (unset)                         — SQLite at ``~/.hermes/state.db``
 
     For alternative backends, instantiate directly with a pre-built backend::
 
@@ -116,22 +115,19 @@ class SessionDB:
         self.read_only = read_only
         self._backend: Optional[SessionDBBackend] = None
 
-        # --- Postgres mode via environment variable ---
+        # --- Backend selection via HERMES_DATABASE_URL ---
         db_url = os.environ.get("HERMES_DATABASE_URL", "").strip()
-        if db_url and db_url.startswith("postgresql"):
+        if db_url:
             try:
-                import psycopg
-                from session_storage.postgres_backend import PostgresBackend
-                conn = psycopg.connect(db_url)
-                backend = PostgresBackend(conn, db_path=self.db_path)
-                backend.init_schema()
-                self._backend = backend
-                logger.info("SessionDB: using Postgres backend (%s)", db_url.split("@")[-1] if "@" in db_url else db_url)
+                self._init_from_url(db_url, read_only)
                 return
             except Exception as exc:
-                _set_last_init_error(f"Postgres connection failed: {exc}")
-                logger.warning("Postgres connection failed (%s), falling back to SQLite", exc)
-                # Fall through to SQLite
+                _set_last_init_error(f"Database URL connection failed: {exc}")
+                logger.warning(
+                    "HERMES_DATABASE_URL connection failed (%s), falling back to default SQLite",
+                    exc,
+                )
+                # Fall through to default SQLite
 
         try:
             if read_only:
@@ -176,6 +172,63 @@ class SessionDB:
         except Exception as exc:
             _set_last_init_error(f"{type(exc).__name__}: {exc}")
             raise
+
+    def _init_from_url(self, url: str, read_only: bool = False) -> None:
+        """Initialize backend from a database URL.
+
+        Supported schemes:
+            sqlite:///path/to/db   — SQLite with explicit path
+            sqlite:///:memory:     — SQLite in-memory
+            postgresql://...       — PostgreSQL
+        """
+        from urllib.parse import urlparse, unquote
+
+        parsed = urlparse(url)
+        scheme = parsed.scheme.lower().replace("+", "").split(":")[0]
+
+        if scheme == "sqlite":
+            # sqlite:///absolute/path or sqlite://relative/path
+            # The path component after sqlite://
+            db_path_str = unquote(parsed.path)
+            if parsed.netloc:
+                # sqlite:///path → netloc is empty, path is /path
+                # sqlite://path → netloc is "path", path is empty
+                db_path_str = parsed.netloc + db_path_str
+
+            if db_path_str == ":memory:" or db_path_str.endswith(":memory:"):
+                self.db_path = Path(":memory:")
+            else:
+                self.db_path = Path(db_path_str)
+
+            import sqlite3 as sqlite3_mod
+            conn = sqlite3_mod.connect(
+                str(self.db_path),
+                check_same_thread=False,
+                timeout=1.0,
+                isolation_level=None,
+            )
+            conn.row_factory = sqlite3_mod.Row
+            apply_wal_with_fallback(conn, db_label=str(self.db_path))
+            conn.execute("PRAGMA foreign_keys=ON")
+            backend = SQLiteBackend(conn, self.db_path, _sqlite3_module=sqlite3_mod)
+            backend.init_schema()
+            self._backend = backend
+            self._backend_write = backend._execute_write
+            backend._execute_write = lambda fn: self._execute_write(fn)
+            logger.info("SessionDB: using SQLite (%s)", self.db_path)
+            return
+
+        if scheme in ("postgresql", "postgres"):
+            import psycopg
+            from session_storage.postgres_backend import PostgresBackend
+            conn = psycopg.connect(url)
+            backend = PostgresBackend(conn, db_path=self.db_path)
+            backend.init_schema()
+            self._backend = backend
+            logger.info("SessionDB: using Postgres (%s)", parsed.hostname or url)
+            return
+
+        raise ValueError(f"Unsupported database URL scheme: '{scheme}' (from {url})")
 
     # ── Properties ─────────────────────────────────────────────────────
 
