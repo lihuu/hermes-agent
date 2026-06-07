@@ -23,10 +23,12 @@ from session_storage.sqlite_backend import (
     SCHEMA_VERSION,
     apply_wal_with_fallback,
 )
+from session_storage.postgres_backend import PostgresBackend
 
 __all__ = [
     "SessionDBBackend",
     "SQLiteBackend",
+    "PostgresBackend",
     "SCHEMA_SQL",
     "SCHEMA_VERSION",
     "apply_wal_with_fallback",
